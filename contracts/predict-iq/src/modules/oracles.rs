@@ -474,6 +474,140 @@ mod tests {
         });
     }
 
+    /// Issue #2112: dedicated coverage for validate_price, decode_feed_id,
+    /// validate_oracle_staleness and cast_external_timestamp.
+    mod oracle_validation {
+        use super::*;
+        use soroban_sdk::testutils::Ledger as _;
+
+        fn fresh_price(e: &Env) -> PythPrice {
+            PythPrice {
+                price: 100_000_000,
+                conf: 1_000,
+                expo: -8,
+                publish_time: e.ledger().timestamp() as i64,
+            }
+        }
+
+        #[test]
+        fn validate_price_accepts_fresh_price() {
+            let e = Env::default();
+            e.ledger().set_timestamp(1_000);
+            let config = valid_config(&e);
+            let price = fresh_price(&e);
+            assert_eq!(validate_price(&e, &price, &config), Ok(()));
+        }
+
+        #[test]
+        fn validate_price_rejects_stale_publish_time() {
+            let e = Env::default();
+            e.ledger().set_timestamp(1_000);
+            let config = valid_config(&e);
+            let mut price = fresh_price(&e);
+            // Age exceeds the configured staleness window.
+            price.publish_time = 1_000 - (MAX_STALENESS_SECONDS as i64) - 1;
+            assert_eq!(
+                validate_price(&e, &price, &config),
+                Err(ErrorCode::StalePrice)
+            );
+        }
+
+        #[test]
+        fn validate_price_rejects_confidence_above_bps_bound() {
+            let e = Env::default();
+            e.ledger().set_timestamp(1_000);
+            let config = valid_config(&e);
+            let mut price = fresh_price(&e);
+            // max_confidence_bps = 100 => max_conf = 100_000_000 * 100 / 10000 = 1_000_000
+            price.conf = 1_000_001;
+            assert_eq!(
+                validate_price(&e, &price, &config),
+                Err(ErrorCode::ConfidenceTooLow)
+            );
+        }
+
+        #[test]
+        fn decode_feed_id_accepts_valid_hex() {
+            let e = Env::default();
+            let feed_id = String::from_str(
+                &e,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            );
+            assert!(decode_feed_id(&e, &feed_id).is_ok());
+        }
+
+        #[test]
+        fn decode_feed_id_rejects_wrong_length() {
+            let e = Env::default();
+            let feed_id = String::from_str(&e, "0123456789abcdef");
+            assert_eq!(decode_feed_id(&e, &feed_id), Err(ErrorCode::OracleFailure));
+        }
+
+        #[test]
+        fn decode_feed_id_rejects_non_hex() {
+            let e = Env::default();
+            let feed_id = String::from_str(
+                &e,
+                "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            );
+            assert_eq!(decode_feed_id(&e, &feed_id), Err(ErrorCode::OracleFailure));
+        }
+
+        #[test]
+        fn validate_oracle_staleness_rejects_fewer_than_min_responses() {
+            let e = Env::default();
+            let id = e.register(crate::PredictIQ, ());
+            let mut config = valid_config(&e);
+            config.min_responses = Some(3);
+            e.as_contract(&id, || {
+                e.storage()
+                    .persistent()
+                    .set(&OracleData::LastUpdate(7, 0), &e.ledger().timestamp());
+                e.storage()
+                    .persistent()
+                    .set(&OracleData::LastUpdate(7, 1), &e.ledger().timestamp());
+                assert_eq!(
+                    validate_oracle_staleness(&e, 7, &config),
+                    Err(ErrorCode::OracleFailure)
+                );
+            });
+        }
+
+        #[test]
+        fn validate_oracle_staleness_accepts_all_reporters_present() {
+            let e = Env::default();
+            let id = e.register(crate::PredictIQ, ());
+            let mut config = valid_config(&e);
+            config.min_responses = Some(3);
+            e.as_contract(&id, || {
+                for i in 0..3u64 {
+                    e.storage()
+                        .persistent()
+                        .set(&OracleData::LastUpdate(7, i), &e.ledger().timestamp());
+                }
+                assert_eq!(validate_oracle_staleness(&e, 7, &config), Ok(()));
+            });
+        }
+
+        #[test]
+        fn cast_external_timestamp_rejects_negative() {
+            assert_eq!(
+                cast_external_timestamp(-1),
+                Err(ErrorCode::InvalidTimestamp)
+            );
+            assert_eq!(
+                cast_external_timestamp(i64::MIN),
+                Err(ErrorCode::InvalidTimestamp)
+            );
+        }
+
+        #[test]
+        fn cast_external_timestamp_accepts_valid_values() {
+            assert_eq!(cast_external_timestamp(0), Ok(0));
+            assert_eq!(cast_external_timestamp(1_700_000_000), Ok(1_700_000_000));
+        }
+    }
+
     // =========================================================================
     // Issue #2094: multi-oracle staleness, Pyth exponent handling, rejections
     // =========================================================================
