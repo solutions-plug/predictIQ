@@ -139,3 +139,107 @@ fn test_full_disputed_lifecycle() {
     let b_result = client.try_claim_winnings(&user_b, &market_id);
     assert!(b_result.is_err());
 }
+
+/// Issue #2067: a dispute filed after the dispute window has closed must be
+/// rejected with `DisputeWindowClosed`, leaving the market in
+/// `PendingResolution` so it can still be finalised on the oracle outcome.
+#[test]
+fn test_dispute_rejected_after_dispute_window_closes() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register_contract(None, PredictIQ);
+    let client = PredictIQClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let gov_token_admin = Address::generate(&env);
+    let gov_token_id = env.register_stellar_asset_contract_v2(gov_token_admin.clone());
+    let gov_token = gov_token_id.address();
+
+    let native_token_admin = Address::generate(&env);
+    let native_token_id = env.register_stellar_asset_contract_v2(native_token_admin.clone());
+    let native_token = native_token_id.address();
+
+    let guardian_addr = Address::generate(&env);
+    let mut guardians = Vec::new(&env);
+    guardians.push_back(Guardian {
+        address: guardian_addr.clone(),
+        voting_power: 100,
+    });
+
+    client.initialize(&admin, &100);
+    client.initialize_guardians(&guardians);
+    client.set_governance_token(&gov_token);
+
+    let creator = Address::generate(&env);
+    let options = Vec::from_array(
+        &env,
+        [
+            String::from_str(&env, "Outcome 0"),
+            String::from_str(&env, "Outcome 1"),
+        ],
+    );
+
+    let oracle_config = OracleConfig {
+        oracle_address: Address::generate(&env),
+        feed_id: String::from_str(&env, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        min_responses: Some(1),
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 100,
+        strike_price: None,
+    };
+
+    env.ledger().with_mut(|li| li.timestamp = 1000);
+    let deadline = 2000;
+    let resolution_deadline = 3000;
+
+    let market_id = client.create_market(
+        &creator,
+        &String::from_str(&env, "Dispute Window Market"),
+        &options,
+        &deadline,
+        &resolution_deadline,
+        &oracle_config,
+        &MarketTier::Basic,
+        &native_token,
+        &0,
+        &0,
+    );
+
+    let user_a = Address::generate(&env);
+    let user_b = Address::generate(&env);
+    let token_client = token::StellarAssetClient::new(&env, &native_token);
+    token_client.mint(&user_a, &10_000);
+    token_client.mint(&user_b, &10_000);
+
+    client.place_bet(&user_a, &market_id, &0, &1_000, &native_token, &None);
+    client.place_bet(&user_b, &market_id, &1, &1_000, &native_token, &None);
+
+    // Resolve via oracle (proposed outcome 1) -> PendingResolution.
+    env.ledger().with_mut(|li| li.timestamp = 3001);
+    client.set_oracle_result(&market_id, &0, &1);
+    client.attempt_oracle_resolution(&market_id);
+    assert_market_status(&client, market_id, MarketStatus::PendingResolution);
+
+    // Jump past the dispute window (default 48h) before filing.
+    let dispute_window = client.get_market_dispute_window(&market_id);
+    env.ledger()
+        .with_mut(|li| li.timestamp = 3001 + dispute_window + 1);
+
+    let result = client.try_file_dispute(&user_a, &market_id);
+    assert!(
+        result.is_err(),
+        "dispute filed after the dispute window must be rejected"
+    );
+
+    // Market must remain PendingResolution and keep the oracle outcome.
+    assert_market_status(&client, market_id, MarketStatus::PendingResolution);
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.winning_outcome, Some(1));
+
+    // Finalisation still succeeds on the oracle outcome once the window closed.
+    client.finalize_resolution(&market_id);
+    assert_market_status(&client, market_id, MarketStatus::Resolved);
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.winning_outcome, Some(1));
+}
