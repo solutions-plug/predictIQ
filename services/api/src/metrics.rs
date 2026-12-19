@@ -701,4 +701,177 @@ mod tests {
         assert!(rendered.contains("layer=\"chain\""));
         assert!(rendered.contains("endpoint=\"oracle_result\""));
     }
+
+    // ── Metric name and label key assertions ───────────────────────────────────
+
+    /// (metric name, expected label keys) for every registered collector.
+    const EXPECTED_METRICS: &[(&str, &[&str])] = &[
+        ("cache_hits_total", &["layer", "endpoint"]),
+        ("cache_misses_total", &["layer", "endpoint"]),
+        ("cache_invalidations_total", &["scope"]),
+        ("http_request_duration_seconds", &["route", "status_code"]),
+        ("rpc_errors_total", &["method"]),
+        ("rpc_fallbacks_total", &["endpoint"]),
+        ("db_query_duration_seconds", &["query_name"]),
+        ("db_timeouts_total", &["operation"]),
+        ("db_pool_exhaustion_total", &["pool"]),
+        ("ledger_gaps_total", &["network"]),
+        ("email_dlq_size", &[]),
+        ("email_queue_depth", &[]),
+        ("db_pool_connections_active", &["pool"]),
+        ("db_pool_connections_idle", &["pool"]),
+        ("db_pool_acquire_duration_seconds", &["pool"]),
+        ("rate_limit_rejections_total", &["route"]),
+        ("deprecated_api_calls_total", &["version"]),
+        ("rate_limiter_redis_errors_total", &["limiter"]),
+        ("auth_failures_total", &["reason"]),
+        ("blockchain_sync_worker_restarts_total", &[]),
+        ("blockchain_sync_worker_last_heartbeat_ts", &[]),
+        ("sendgrid_retries_total", &["reason"]),
+        ("worker_crash_total", &["worker"]),
+        ("otel_export_errors_total", &["reason"]),
+        ("worker_status", &["name"]),
+        ("cache_circuit_breaker_state", &["state"]),
+        ("watched_tx_count", &[]),
+    ];
+
+    #[test]
+    fn all_expected_metrics_are_registered_with_expected_label_keys() {
+        let m = Metrics::new().unwrap();
+        let families = m.registry.gather();
+        for (name, label_keys) in EXPECTED_METRICS {
+            let family = families
+                .iter()
+                .find(|f| f.get_name() == *name)
+                .unwrap_or_else(|| panic!("metric {} is not registered", name));
+            let actual: Vec<&str> = family
+                .get_metric()
+                .first()
+                .map(|metric| metric.get_label().iter().map(|l| l.get_name()).collect())
+                .unwrap_or_default();
+            assert_eq!(
+                actual, *label_keys,
+                "label keys for metric {} changed",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn registry_contains_no_unexpected_metrics() {
+        let m = Metrics::new().unwrap();
+        let families = m.registry.gather();
+        assert_eq!(
+            families.len(),
+            EXPECTED_METRICS.len(),
+            "unexpected metric registered: {:?}",
+            families
+                .iter()
+                .map(|f| f.get_name())
+                .filter(|n| !EXPECTED_METRICS.iter().any(|(e, _)| e == n))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // ── Counter increments ─────────────────────────────────────────────────────
+
+    #[test]
+    fn counter_increments_are_recorded() {
+        let m = Metrics::new().unwrap();
+        m.observe_hit("db", "statistics");
+        m.observe_hit("db", "statistics");
+        m.observe_miss("api", "featured_markets");
+        m.observe_invalidation("market_resolve", 5);
+        m.observe_rpc_error("getContractData");
+        m.observe_rpc_fallback("market_data");
+        m.observe_db_timeout("statistics");
+        m.observe_db_pool_exhaustion("api");
+        m.observe_ledger_gap("testnet", 3);
+        m.observe_rate_limit_rejection("ratelimit");
+        m.observe_deprecated_api_call("v1");
+        m.observe_rate_limiter_redis_error("login");
+        m.observe_auth_failure("invalid_api_key");
+        m.observe_sync_worker_restart();
+        m.observe_sendgrid_retry("rate_limited");
+        m.observe_otel_export_error("unreachable");
+        m.worker_crash_total.with_label_values(&["sync"]).inc();
+        let rendered = m.render().unwrap();
+        assert!(rendered.contains("cache_hits_total{endpoint=\"statistics\",layer=\"db\"} 2"));
+        assert!(rendered.contains("cache_misses_total{endpoint=\"featured_markets\",layer=\"api\"} 1"));
+        assert!(rendered.contains("cache_invalidations_total{scope=\"market_resolve\"} 5"));
+        assert!(rendered.contains("rpc_errors_total{method=\"getcontractdata\"} 1"));
+        assert!(rendered.contains("rpc_fallbacks_total{endpoint=\"market_data\"} 1"));
+        assert!(rendered.contains("db_timeouts_total{operation=\"statistics\"} 1"));
+        assert!(rendered.contains("db_pool_exhaustion_total{pool=\"api\"} 1"));
+        assert!(rendered.contains("ledger_gaps_total{network=\"testnet\"} 3"));
+        assert!(rendered.contains("rate_limit_rejections_total{route=\"ratelimit\"} 1"));
+        assert!(rendered.contains("deprecated_api_calls_total{version=\"v1\"} 1"));
+        assert!(rendered.contains("rate_limiter_redis_errors_total{limiter=\"login\"} 1"));
+        assert!(rendered.contains("auth_failures_total{reason=\"invalid_api_key\"} 1"));
+        assert!(rendered.contains("blockchain_sync_worker_restarts_total 1"));
+        assert!(rendered.contains("sendgrid_retries_total{reason=\"rate_limited\"} 1"));
+        assert!(rendered.contains("otel_export_errors_total{reason=\"unreachable\"} 1"));
+        assert!(rendered.contains("worker_crash_total{worker=\"sync\"} 1"));
+    }
+
+    #[test]
+    fn zero_count_increments_are_noops() {
+        let m = Metrics::new().unwrap();
+        m.observe_invalidation("market_resolve", 0);
+        m.observe_ledger_gap("testnet", 0);
+        m.observe_tx_eviction(0);
+        let rendered = m.render().unwrap();
+        assert!(!rendered.contains("cache_invalidations_total"));
+        assert!(!rendered.contains("ledger_gaps_total"));
+    }
+
+    // ── Histogram observations ─────────────────────────────────────────────────
+
+    #[test]
+    fn histogram_observations_record_count_and_sum() {
+        let m = Metrics::new().unwrap();
+        m.observe_request("statistics", 200, 0.05);
+        m.observe_request("statistics", 200, 0.15);
+        m.observe_db_query_duration("test_query", Duration::from_millis(100));
+        m.observe_pool_acquire("pool_10", Duration::from_millis(2));
+        let rendered = m.render().unwrap();
+        assert!(rendered.contains(
+            "http_request_duration_seconds_count{route=\"statistics\",status_code=\"200\"} 2"
+        ));
+        assert!(rendered.contains(
+            "http_request_duration_seconds_sum{route=\"statistics\",status_code=\"200\"} 0.2"
+        ));
+        assert!(rendered.contains("db_query_duration_seconds_count{query_name=\"test_query\"} 1"));
+        assert!(rendered.contains("db_pool_acquire_duration_seconds_count{pool=\"pool_10\"} 1"));
+    }
+
+    // ── Duplicate registration behaviour ───────────────────────────────────────
+
+    #[test]
+    fn duplicate_registration_fails_loudly() {
+        let m = Metrics::new().unwrap();
+        let duplicate = IntCounterVec::new(
+            prometheus::Opts::new("cache_hits_total", "duplicate"),
+            &["layer", "endpoint"],
+        )
+        .unwrap();
+        let err = m
+            .registry
+            .register(Box::new(duplicate))
+            .expect_err("duplicate registration must fail");
+        assert!(
+            err.to_string().contains("cache_hits_total"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn metrics_new_is_idempotent_across_instances() {
+        let first = Metrics::new().unwrap();
+        let second = Metrics::new().unwrap();
+        first.observe_hit("db", "statistics");
+        let rendered = second.render().unwrap();
+        assert!(!rendered.contains("cache_hits_total{endpoint=\"statistics\",layer=\"db\"} 1"));
+    }
 }
