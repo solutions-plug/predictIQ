@@ -105,6 +105,42 @@ describe("SharedStore (Redis-backed) behaviour", () => {
     expect(await store.get("x")).toBeUndefined();
   });
 
+  it("keeps the newest entries and drops the oldest under concurrent writes past capacity", async () => {
+    const redis = new FakeRedis(3);
+    const store = new RedisCacheStore(redis as any);
+    const keys = ["a", "b", "c", "d", "e", "f"];
+
+    await Promise.all(keys.map((k) => store.set(k, Buffer.from(k), 60_000)));
+
+    expect(redis.size()).toBe(3);
+    const survivors = await Promise.all(keys.map((k) => store.get(k)));
+    const present = keys.filter((_, i) => survivors[i] !== undefined);
+    expect(present).toEqual(keys.slice(-3));
+    for (const k of present) {
+      expect((await store.get(k))?.toString()).toBe(k);
+    }
+  });
+
+  it("expires job entries after their TTL and drops them from listJobs", async () => {
+    const redis = new FakeRedis();
+    const store = new RedisJobStore(redis as any, "tts:job:", 1);
+    await store.setJob(job("expiring"));
+    expect((await store.getJob("expiring"))?.id).toBe("expiring");
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await store.getJob("expiring")).toBeUndefined();
+    expect(await store.listJobs()).toEqual([]);
+  });
+
+  it("expires rate-limit counters after the window so the next hit restarts at 1", async () => {
+    const store = new RedisRateLimitStore(new FakeRedis() as any);
+    expect(await store.incr("k", 1)).toBe(1);
+    expect(await store.incr("k", 1)).toBe(2);
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await store.incr("k", 1)).toBe(1);
+  });
+
   it("returns a defined empty result for never-written keys instead of throwing", async () => {
     const redis = new FakeRedis() as any;
     await expect(new RedisJobStore(redis).getJob("nope")).resolves.toBeUndefined();

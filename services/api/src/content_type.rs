@@ -230,4 +230,39 @@ mod tests {
             assert_eq!(body, "inner-ok");
         }
     }
+
+    #[tokio::test]
+    async fn malformed_content_type_on_post_is_rejected_with_415() {
+        let malformed = [
+            "application/json; charset=",
+            "application/json;",
+            "application/json; ",
+            "application/json; charset",
+            "application/json; =utf-8",
+            "application/json; charset=utf-8;",
+        ];
+        for ct in malformed {
+            let (status, body) = send(Method::POST, Some(ct)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected 415 for Content-Type {ct:?}"
+            );
+            assert!(
+                body.contains("\"error\":\"unsupported_media_type\""),
+                "missing error code for Content-Type {ct:?}: {body}"
+            );
+            assert!(body.contains("\"required\":\"application/json\""));
+            assert!(body.contains(&format!("\"received\":\"{ct}\"")));
+        }
+    }
+
+    #[tokio::test]
+    async fn exempt_methods_bypass_check_even_with_malformed_content_type() {
+        for m in [Method::GET, Method::DELETE] {
+            let (status, body) = send(m, Some("application/json; charset=")).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, "inner-ok");
+        }
+    }
 }

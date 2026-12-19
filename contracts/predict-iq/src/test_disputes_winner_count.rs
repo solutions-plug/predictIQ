@@ -346,6 +346,66 @@ fn test_resolve_pull_mode_when_winners_one_above_threshold() {
     );
 }
 
+/// Multi-winner dispute: every winner on the disputed outcome is recorded and
+/// paid out, and the market ends in the Resolved state.
+#[test]
+fn test_multi_winner_dispute_records_and_pays_every_winner() {
+    let (e, _admin, _, client) = setup();
+    let (market_id, token_address) = create_market(&client, &e, 1000, 2000);
+
+    // Three distinct winners on outcome 0, one loser on outcome 1.
+    let w1 = place_bet(&client, &e, market_id, 0, 100, &token_address);
+    let w2 = place_bet(&client, &e, market_id, 0, 100, &token_address);
+    let w3 = place_bet(&client, &e, market_id, 0, 100, &token_address);
+    place_bet(&client, &e, market_id, 1, 100, &token_address);
+
+    // Every winner is recorded in the per-outcome counter.
+    assert_eq!(client.count_bets_for_outcome(&market_id, &0), 3);
+    assert_eq!(client.get_resolution_metrics(&market_id, &0).winner_count, 3);
+
+    client.resolve_market(&market_id, &0);
+
+    // Dispute state after resolution.
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, types::MarketStatus::Resolved);
+    assert_eq!(market.winning_outcome, Some(0));
+    assert_eq!(market.winner_counts.get(0).unwrap_or(0), 3);
+
+    // Every winner is paid; the loser gets nothing.
+    let p1 = client.claim_winnings(&w1, &market_id);
+    let p2 = client.claim_winnings(&w2, &market_id);
+    let p3 = client.claim_winnings(&w3, &market_id);
+    assert!(p1 > 0, "winner 1 must be paid");
+    assert!(p2 > 0, "winner 2 must be paid");
+    assert!(p3 > 0, "winner 3 must be paid");
+    assert_eq!(p1 + p2 + p3, 400, "all winning stakes must be paid out");
+}
+
+/// A dispute whose declared winner count exceeds the outcome count must be
+/// rejected with the expected error variant and leave the market unresolved.
+#[test]
+fn test_dispute_winner_count_exceeding_outcome_count_errors() {
+    let (e, _admin, _, client) = setup();
+    let (market_id, token_address) = create_market(&client, &e, 1000, 2000);
+
+    // Only two bettors on outcome 0, but the threshold is set below that count.
+    place_bet(&client, &e, market_id, 0, 100, &token_address);
+    place_bet(&client, &e, market_id, 0, 100, &token_address);
+    client.set_max_push_payout_winners(&1);
+
+    let result = client.try_resolve_market(&market_id, &0);
+    assert_eq!(
+        result,
+        Err(Ok(errors::ErrorCode::TooManyWinners)),
+        "declared winner count above the outcome count must return TooManyWinners"
+    );
+
+    // Dispute state after the rejected resolution: market stays unresolved.
+    let market = client.get_market(&market_id).unwrap();
+    assert_ne!(market.status, types::MarketStatus::Resolved);
+    assert_eq!(market.winning_outcome, None);
+}
+
 /// Boundary triple: verify all three cases (below, equal, above) in one sweep
 /// using a custom threshold, ensuring no off-by-one in the branch condition.
 #[test]

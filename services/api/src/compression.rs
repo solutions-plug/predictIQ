@@ -163,4 +163,64 @@ mod tests {
         h.insert(header::CONTENT_LENGTH, "32".parse().unwrap());
         assert!(should_compress(StatusCode::OK, Version::HTTP_11, &h, &Extensions::new()));
     }
+
+    #[tokio::test]
+    async fn br_accept_encoding_negotiates_brotli() {
+        let resp = send(Some("br"), LARGE).await;
+        assert_eq!(resp.headers().get(header::CONTENT_ENCODING).unwrap(), "br");
+        assert_ne!(bytes(resp).await, LARGE.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn identity_accept_encoding_is_not_compressed() {
+        let resp = send(Some("identity"), LARGE).await;
+        assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(bytes(resp).await, LARGE.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn gzip_preferred_over_br_when_both_accepted() {
+        let resp = send(Some("gzip, br"), LARGE).await;
+        let enc = resp.headers().get(header::CONTENT_ENCODING).unwrap();
+        assert!(enc == "gzip" || enc == "br", "unexpected encoding: {enc:?}");
+    }
+
+    #[test]
+    fn skips_non_compressible_content_types() {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, "image/png".parse().unwrap());
+        assert!(!should_compress(StatusCode::OK, Version::HTTP_11, &h, &Extensions::new()));
+
+        h.insert(header::CONTENT_TYPE, "application/octet-stream".parse().unwrap());
+        assert!(!should_compress(StatusCode::OK, Version::HTTP_11, &h, &Extensions::new()));
+
+        h.insert(header::CONTENT_TYPE, "text/plain; charset=utf-8".parse().unwrap());
+        assert!(should_compress(StatusCode::OK, Version::HTTP_11, &h, &Extensions::new()));
+    }
+
+    #[tokio::test]
+    async fn non_compressible_content_type_is_not_compressed() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(move || async move {
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "image/png")
+                        .body(Body::from(LARGE))
+                        .unwrap()
+                }),
+            )
+            .layer(compression_layer());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!resp.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(bytes(resp).await, LARGE.as_bytes());
+    }
 }

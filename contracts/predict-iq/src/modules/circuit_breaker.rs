@@ -337,3 +337,108 @@ mod threshold_tests {
         assert_eq!(ops, 1);
     }
 }
+
+/// Issue #2071: state-transition and cooldown coverage for the breaker itself.
+#[cfg(test)]
+mod state_transition_tests {
+    use super::{
+        get_state, maybe_recover, require_closed, set_state, DataKey, COOLDOWN_SECONDS,
+        HALF_OPEN_MAX_OPS,
+    };
+    use crate::errors::ErrorCode;
+    use crate::modules::admin;
+    use crate::types::CircuitBreakerState;
+    use soroban_sdk::{testutils::Address as _, Address, Env};
+
+    fn setup_admin(e: &Env) -> Address {
+        let admin = Address::generate(e);
+        admin::set_admin(e, admin.clone());
+        admin
+    }
+
+    fn trip_open(e: &Env, at: u64) {
+        e.mock_all_auths();
+        setup_admin(e);
+        e.ledger().with_mut(|li| li.timestamp = at);
+        set_state(e, CircuitBreakerState::Open).unwrap();
+    }
+
+    #[test]
+    fn default_state_is_closed() {
+        let e = Env::default();
+        assert_eq!(get_state(&e), CircuitBreakerState::Closed);
+        assert!(require_closed(&e).is_ok());
+    }
+
+    #[test]
+    fn closed_to_open_blocks_guarded_operation() {
+        let e = Env::default();
+        trip_open(&e, 1_000);
+        assert_eq!(get_state(&e), CircuitBreakerState::Open);
+        assert_eq!(require_closed(&e), Err(ErrorCode::ContractPaused));
+    }
+
+    #[test]
+    fn open_stays_open_before_cooldown_expiry() {
+        let e = Env::default();
+        trip_open(&e, 1_000);
+        e.ledger()
+            .with_mut(|li| li.timestamp = 1_000 + COOLDOWN_SECONDS - 1);
+        maybe_recover(&e);
+        assert_eq!(get_state(&e), CircuitBreakerState::Open);
+        assert_eq!(require_closed(&e), Err(ErrorCode::ContractPaused));
+    }
+
+    #[test]
+    fn cooldown_expiry_moves_open_to_half_open() {
+        let e = Env::default();
+        trip_open(&e, 1_000);
+        e.ledger()
+            .with_mut(|li| li.timestamp = 1_000 + COOLDOWN_SECONDS);
+        maybe_recover(&e);
+        assert_eq!(get_state(&e), CircuitBreakerState::HalfOpen);
+        let ops: u32 = e
+            .storage()
+            .instance()
+            .get(&DataKey::HalfOpenOps)
+            .unwrap_or(0);
+        assert_eq!(ops, 0);
+    }
+
+    #[test]
+    fn half_open_admits_probes_then_reopens() {
+        let e = Env::default();
+        trip_open(&e, 1_000);
+        e.ledger()
+            .with_mut(|li| li.timestamp = 1_000 + COOLDOWN_SECONDS);
+        for _ in 0..HALF_OPEN_MAX_OPS {
+            assert!(require_closed(&e).is_ok());
+        }
+        assert_eq!(get_state(&e), CircuitBreakerState::HalfOpen);
+        assert_eq!(require_closed(&e), Err(ErrorCode::ContractPaused));
+        assert_eq!(get_state(&e), CircuitBreakerState::Open);
+    }
+
+    #[test]
+    fn half_open_can_be_closed_again() {
+        let e = Env::default();
+        trip_open(&e, 1_000);
+        e.ledger()
+            .with_mut(|li| li.timestamp = 1_000 + COOLDOWN_SECONDS);
+        maybe_recover(&e);
+        assert_eq!(get_state(&e), CircuitBreakerState::HalfOpen);
+        set_state(&e, CircuitBreakerState::Closed).unwrap();
+        assert_eq!(get_state(&e), CircuitBreakerState::Closed);
+        assert!(require_closed(&e).is_ok());
+    }
+
+    #[test]
+    fn maybe_recover_is_noop_when_not_open() {
+        let e = Env::default();
+        e.mock_all_auths();
+        setup_admin(&e);
+        e.ledger().with_mut(|li| li.timestamp = 1_000);
+        maybe_recover(&e);
+        assert_eq!(get_state(&e), CircuitBreakerState::Closed);
+    }
+}

@@ -1046,6 +1046,112 @@ fn validate_market_id_param(market_id: &str) -> Result<i64, ApiError> {
         .map_err(|e| ApiError::bad_request(e.to_string()))
 }
 
+#[cfg(test)]
+mod handler_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    async fn body_json(resp: Response) -> serde_json::Value {
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn assert_error_contract(body: &serde_json::Value, code: &str, message: &str) {
+        assert_eq!(body["code"], code);
+        assert_eq!(body["message"], message);
+        assert!(body.get("status").is_none(), "status must not be serialised");
+    }
+
+    #[tokio::test]
+    async fn api_error_bad_request_matches_contract() {
+        let resp = ApiError::bad_request("invalid input").into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        assert_error_contract(&body, "BAD_REQUEST", "invalid input");
+    }
+
+    #[tokio::test]
+    async fn api_error_not_found_matches_contract() {
+        let resp = ApiError::not_found("API key not found.").into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        assert_error_contract(&body, "NOT_FOUND", "API key not found.");
+    }
+
+    #[tokio::test]
+    async fn api_error_service_unavailable_matches_contract() {
+        let resp = ApiError::service_unavailable("database query timed out").into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body_json(resp).await;
+        assert_error_contract(&body, "SERVICE_UNAVAILABLE", "database query timed out");
+    }
+
+    #[tokio::test]
+    async fn api_error_internal_matches_contract() {
+        let resp = ApiError::internal(anyhow::anyhow!("boom")).into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(resp).await;
+        assert_error_contract(&body, "INTERNAL_ERROR", "An internal error occurred.");
+    }
+
+    #[test]
+    fn into_api_error_maps_db_timeout_to_502_contract() {
+        let err = anyhow::Error::new(DbError::Timeout);
+        let api = into_api_error(err);
+        assert_eq!(api.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(api.code, "SERVICE_UNAVAILABLE");
+        assert_eq!(api.message, "database query timed out");
+    }
+
+    #[test]
+    fn into_api_error_maps_pool_exhausted_to_502_contract() {
+        let err = anyhow::Error::new(DbError::PoolExhausted);
+        let api = into_api_error(err);
+        assert_eq!(api.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(api.code, "SERVICE_UNAVAILABLE");
+        assert_eq!(api.message, "database connection pool exhausted");
+    }
+
+    #[test]
+    fn into_api_error_maps_constraint_violation_to_conflict() {
+        let err = anyhow::Error::new(DbError::ConstraintViolation("dup".to_string()));
+        let api = into_api_error(err);
+        assert_eq!(api.status, StatusCode::CONFLICT);
+        assert_eq!(api.code, "CONFLICT");
+        assert_eq!(api.message, "A record with this value already exists.");
+    }
+
+    #[test]
+    fn invalid_market_id_param_returns_400_contract() {
+        let api = validate_market_id_param("not-a-number").unwrap_err();
+        assert_eq!(api.status, StatusCode::BAD_REQUEST);
+        assert_eq!(api.code, "BAD_REQUEST");
+        assert!(!api.message.is_empty());
+    }
+
+    #[test]
+    fn valid_market_id_param_parses() {
+        assert_eq!(validate_market_id_param("42").unwrap(), 42);
+    }
+
+    #[test]
+    fn invalid_user_address_param_returns_400_contract() {
+        let api = validate_user_address_param("not-an-address").unwrap_err();
+        assert_eq!(api.status, StatusCode::BAD_REQUEST);
+        assert_eq!(api.code, "BAD_REQUEST");
+        assert!(!api.message.is_empty());
+    }
+
+    #[tokio::test]
+    async fn health_live_returns_200_success_body() {
+        let resp = health_live().await.into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["status"], "ok");
+        assert!(body["timestamp"].is_string());
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/users/{address}/positions",

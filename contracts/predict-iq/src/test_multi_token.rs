@@ -329,3 +329,135 @@ fn test_wrong_token_rejected() {
     // Should fail with InvalidBetAmount error
     assert_eq!(result, Err(Ok(ErrorCode::InvalidBetAmount)));
 }
+
+/// Issue #2057: creating a market with a token that is not on the allowlist
+/// must be rejected with TokenNotAllowed and must not persist any market.
+#[test]
+fn test_create_market_rejects_unregistered_token() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let contract_id = e.register(PredictIQ, ());
+    let client = PredictIQClient::new(&e, &contract_id);
+    client.initialize(&admin, &100);
+
+    // Configure an allowlist containing only USDC, so any other token is unsupported.
+    let token_admin = Address::generate(&e);
+    let usdc_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let usdc_address = usdc_id.address();
+    client.add_allowed_token(&usdc_address);
+
+    let unsupported_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let unsupported_address = unsupported_id.address();
+    assert!(!client.is_token_allowed(&unsupported_address));
+
+    let creator = Address::generate(&e);
+    let mut options = Vec::new(&e);
+    options.push_back(String::from_str(&e, "Yes"));
+    options.push_back(String::from_str(&e, "No"));
+
+    let oracle_config = types::OracleConfig {
+        oracle_address: Address::generate(&e),
+        feed_id: String::from_str(&e, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        min_responses: 1,
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+
+    let result = client.try_create_market(
+        &creator,
+        &String::from_str(&e, "Unsupported token market"),
+        &options,
+        &1000,
+        &2000,
+        &oracle_config,
+        &types::MarketTier::Basic,
+        &unsupported_address,
+        &0,
+        &0,
+    );
+
+    assert_eq!(result, Err(Ok(ErrorCode::TokenNotAllowed)));
+
+    // No market state was written.
+    assert_eq!(client.get_markets(&0, &10).len(), 0);
+    assert!(client.get_market(&1).is_none());
+}
+
+/// Issue #2057: placing a bet with a token that is not on the allowlist must be
+/// rejected with InvalidToken and must not move funds or write bet state.
+#[test]
+fn test_place_bet_rejects_unregistered_token() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let contract_id = e.register(PredictIQ, ());
+    let client = PredictIQClient::new(&e, &contract_id);
+    client.initialize(&admin, &100);
+
+    let token_admin = Address::generate(&e);
+    let usdc_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let usdc_address = usdc_id.address();
+    let usdc_client = token::StellarAssetClient::new(&e, &usdc_address);
+    client.add_allowed_token(&usdc_address);
+
+    let creator = Address::generate(&e);
+    let mut options = Vec::new(&e);
+    options.push_back(String::from_str(&e, "Yes"));
+    options.push_back(String::from_str(&e, "No"));
+
+    let oracle_config = types::OracleConfig {
+        oracle_address: Address::generate(&e),
+        feed_id: String::from_str(&e, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        min_responses: 1,
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+
+    let market_id = client.create_market(
+        &creator,
+        &String::from_str(&e, "USDC market"),
+        &options,
+        &1000,
+        &2000,
+        &oracle_config,
+        &types::MarketTier::Basic,
+        &usdc_address,
+        &0,
+        &0,
+    );
+
+    // Unsupported token, funded so the only reason to reject is the allowlist.
+    let unsupported_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let unsupported_address = unsupported_id.address();
+    let unsupported_client = token::StellarAssetClient::new(&e, &unsupported_address);
+    assert!(!client.is_token_allowed(&unsupported_address));
+
+    let bettor = Address::generate(&e);
+    unsupported_client.mint(&bettor, &1_000_000_000);
+
+    let result = client.try_place_bet(
+        &bettor,
+        &market_id,
+        &0,
+        &1_000_000,
+        &unsupported_address,
+        &None,
+    );
+
+    assert_eq!(result, Err(Ok(ErrorCode::InvalidToken)));
+
+    // No bet state, no stake, and no balance movement.
+    assert!(client.get_bet(&market_id, &bettor, &0).is_none());
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.total_staked, 0);
+    assert_eq!(client.get_outcome_stake(&market_id, &0), 0);
+    let unsupported_token = token::Client::new(&e, &unsupported_address);
+    assert_eq!(unsupported_token.balance(&bettor), 1_000_000_000);
+    let usdc_token = token::Client::new(&e, &usdc_address);
+    assert_eq!(usdc_token.balance(&bettor), 0);
+}

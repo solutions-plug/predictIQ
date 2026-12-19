@@ -197,6 +197,93 @@ fn test_exact_60_percent_is_not_a_tie() {
     assert_eq!(market.winning_outcome, Some(0));
 }
 
+/// Three-way tie (all three outcomes share the top tally) → NoMajorityReached.
+/// Documented tie rule: no outcome reaches the 60 % supermajority, so the
+/// resolution is inconclusive and must not pick a winner.
+#[test]
+fn test_three_way_tie_all_equal_returns_no_majority() {
+    let e = Env::default();
+    let (client, contract_id, _, token_address) = setup(&e);
+
+    let market_id = create_market(&e, &client, &token_address, 3);
+
+    // outcome 0: 3333, outcome 1: 3333, outcome 2: 3334 → top share ≈ 33.3 % < 60 %
+    set_disputed_with_tallies(
+        &e,
+        &contract_id,
+        market_id,
+        &[(0, 3333), (1, 3333), (2, 3334)],
+    );
+    advance_past_voting_period(&e);
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::NoMajorityReached)));
+
+    // No winner may be recorded for an inconclusive tie.
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, MarketStatus::Disputed);
+    assert_eq!(market.winning_outcome, None);
+}
+
+/// Tie where one outcome has zero votes → NoMajorityReached.
+/// A zero-vote outcome must never be treated as a winner, and the tie between
+/// the two voted outcomes still fails the 60 % threshold.
+#[test]
+fn test_tie_with_zero_vote_outcome_returns_no_majority() {
+    let e = Env::default();
+    let (client, contract_id, _, token_address) = setup(&e);
+
+    let market_id = create_market(&e, &client, &token_address, 3);
+
+    // outcome 0: 5000, outcome 1: 5000, outcome 2: 0 → 50 % each, below 60 %
+    set_disputed_with_tallies(
+        &e,
+        &contract_id,
+        market_id,
+        &[(0, 5000), (1, 5000), (2, 0)],
+    );
+    advance_past_voting_period(&e);
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::NoMajorityReached)));
+
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, MarketStatus::Disputed);
+    assert_eq!(market.winning_outcome, None);
+}
+
+/// Tie result must be deterministic regardless of outcome ordering: the same
+/// tallies assigned to different outcome indices must all yield the same
+/// `NoMajorityReached` error and leave the market unresolved.
+#[test]
+fn test_tie_result_is_deterministic_regardless_of_outcome_ordering() {
+    let orderings: [[(u32, i128); 3]; 3] = [
+        [(0, 4000), (1, 4000), (2, 2000)],
+        [(0, 2000), (1, 4000), (2, 4000)],
+        [(0, 4000), (1, 2000), (2, 4000)],
+    ];
+
+    for tallies in orderings.iter() {
+        let e = Env::default();
+        let (client, contract_id, _, token_address) = setup(&e);
+
+        let market_id = create_market(&e, &client, &token_address, 3);
+        set_disputed_with_tallies(&e, &contract_id, market_id, tallies);
+        advance_past_voting_period(&e);
+
+        let result = client.try_finalize_resolution(&market_id);
+        assert_eq!(
+            result,
+            Err(Ok(ErrorCode::NoMajorityReached)),
+            "tie outcome must be independent of outcome ordering"
+        );
+
+        let market = client.get_market(&market_id).unwrap();
+        assert_eq!(market.status, MarketStatus::Disputed);
+        assert_eq!(market.winning_outcome, None);
+    }
+}
+
 /// After a tie, admin_fallback_resolution must succeed (tie confirms deadlock).
 #[test]
 fn test_admin_fallback_allowed_after_tie() {

@@ -147,4 +147,93 @@ mod tests {
             assert!(!e.storage().instance().has(&key));
         }
     }
+
+    #[test]
+    fn test_archive_bounds_empty_archive() {
+        let e = Env::default();
+
+        assert_eq!(get_archived_count(&e), 0);
+        assert_eq!(get_archived_market_ids(&e, 0, 10).len(), 0);
+        assert_eq!(get_archived_market_ids(&e, 5, 10).len(), 0);
+    }
+
+    #[test]
+    fn test_archive_bounds_offset_past_end() {
+        let e = Env::default();
+        for i in 0..3u64 {
+            archive_market(&e, i);
+        }
+
+        // An offset at or beyond the archive size yields an empty page.
+        assert_eq!(get_archived_market_ids(&e, 3, 10).len(), 0);
+        assert_eq!(get_archived_market_ids(&e, 100, 10).len(), 0);
+    }
+
+    #[test]
+    fn test_archive_bounds_partial_tail_page() {
+        let e = Env::default();
+        for i in 0..5u64 {
+            archive_market(&e, i);
+        }
+
+        // The final page is truncated at the archive count.
+        let tail = get_archived_market_ids(&e, 3, 10);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail.get(0), Some(3));
+        assert_eq!(tail.get(1), Some(4));
+    }
+
+    #[test]
+    fn test_archive_bounds_zero_limit() {
+        let e = Env::default();
+        for i in 0..4u64 {
+            archive_market(&e, i);
+        }
+
+        assert_eq!(get_archived_market_ids(&e, 0, 0).len(), 0);
+    }
+
+    #[test]
+    fn test_archive_retrieval_preserves_order_and_pagination() {
+        let e = Env::default();
+        for i in 0..7u64 {
+            archive_market(&e, 100 + i);
+        }
+
+        let first = get_archived_market_ids(&e, 0, 3);
+        assert_eq!(first.len(), 3);
+        assert_eq!(first.get(0), Some(100));
+        assert_eq!(first.get(1), Some(101));
+        assert_eq!(first.get(2), Some(102));
+
+        let second = get_archived_market_ids(&e, 3, 3);
+        assert_eq!(second.len(), 3);
+        assert_eq!(second.get(0), Some(103));
+        assert_eq!(second.get(1), Some(104));
+        assert_eq!(second.get(2), Some(105));
+
+        let third = get_archived_market_ids(&e, 6, 3);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third.get(0), Some(106));
+    }
+
+    #[test]
+    fn test_archive_retrieval_extends_ttl() {
+        let e = Env::default();
+        e.ledger().with_mut(|l| {
+            l.sequence_number = 10;
+        });
+
+        archive_market(&e, 42);
+        let key = DataKey::ArchivedMarket(1);
+        let ttl_before = e.storage().persistent().get_ttl(&key);
+
+        e.ledger().with_mut(|l| {
+            l.sequence_number = 500;
+        });
+
+        let result = get_archived_market_ids(&e, 0, 1);
+        assert_eq!(result.get(0), Some(42));
+        assert!(e.storage().persistent().get_ttl(&key) >= ttl_before);
+    }
 }

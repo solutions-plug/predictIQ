@@ -322,6 +322,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn versioning_middleware_defaults_to_current_version_when_header_absent() {
+        let router = versioning_router(test_metrics());
+        let response = router
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn versioning_middleware_negotiates_supported_version_case_insensitively() {
+        let router = versioning_router(test_metrics());
+        let response = router
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/ping")
+                    .header("API-Version", "  V1 ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn versioning_middleware_rejects_unsupported_version_by_falling_back() {
+        // Unsupported versions are not honoured; the middleware falls back to
+        // the current version rather than failing the request.
+        let router = versioning_router(test_metrics());
+        let response = router
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/ping")
+                    .header("API-Version", "v99")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn supported_and_deprecated_version_constants_match_spec() {
+        assert_eq!(CURRENT_VERSION, "v1");
+        assert!(SUPPORTED_VERSIONS.contains(&CURRENT_VERSION));
+        assert!(DEPRECATED_VERSIONS.contains(&"v1"));
+    }
+
+    #[test]
+    fn deprecation_sampler_logs_once_per_client_and_version() {
+        let sampler = DeprecationSampler::new();
+        assert!(sampler.should_log("1.2.3.4", "v1"));
+        assert!(!sampler.should_log("1.2.3.4", "v1"));
+        assert!(sampler.should_log("5.6.7.8", "v1"));
+        assert!(sampler.should_log("1.2.3.4", "v2"));
+    }
+
+    #[tokio::test]
     async fn deprecated_api_calls_total_incremented_on_every_request() {
         let metrics = test_metrics();
         let router = versioning_router(metrics.clone());

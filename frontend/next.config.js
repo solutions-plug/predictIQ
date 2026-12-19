@@ -1,25 +1,9 @@
 // Validate required environment variables at build time.
 // If any are missing the build aborts with a clear error rather than
 // producing a bundle that fails silently at runtime.
-const { z } = require('zod');
+const { envSchema, validateEnv } = require('./env.config');
 
-const envSchema = z.object({
-  NEXT_PUBLIC_API_URL: z
-    .string()
-    .min(1, 'NEXT_PUBLIC_API_URL must not be empty')
-    .url('NEXT_PUBLIC_API_URL must be a valid URL'),
-});
-
-const envResult = envSchema.safeParse({
-  NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL,
-});
-
-if (!envResult.success) {
-  const issues = envResult.error.issues
-    .map((e) => `  - ${e.path.join('.')}: ${e.message}`)
-    .join('\n');
-  throw new Error(`\nMissing or invalid environment variables:\n${issues}\n`);
-}
+validateEnv(process.env);
 
 const withBundleAnalyzer = require('@next/bundle-analyzer')({
   enabled: process.env.ANALYZE === 'true',
@@ -84,3 +68,5 @@ const nextConfig = {
 };
 
 module.exports = withBundleAnalyzer(nextConfig);
+module.exports.envSchema = envSchema;
+module.exports.validateEnv = validateEnv;
