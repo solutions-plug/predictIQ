@@ -257,6 +257,181 @@ mod tests {
         assert_eq!(entries[0].error_message.as_deref(), Some("HTTP 500 Internal Server Error"));
     }
 
+    // ── #2016: redaction, sink failure, actor/route recording ────────────────
+
+    /// A fake audit sink that always fails, to exercise sink-failure handling.
+    #[derive(Clone, Default)]
+    struct FailingAuditLogger {
+        attempts: Arc<Mutex<usize>>,
+    }
+
+    impl FailingAuditLogger {
+        async fn log(&self, _entry: AuditLogEntry) -> Result<i64, anyhow::Error> {
+            *self.attempts.lock().await += 1;
+            Err(anyhow::anyhow!("simulated audit sink failure"))
+        }
+
+        async fn attempts(&self) -> usize {
+            *self.attempts.lock().await
+        }
+    }
+
+    /// Build a router whose audit sink always fails. The middleware must still
+    /// return the handler's response and must not panic when the sink errors.
+    fn app_with_failing_sink() -> (Router, FailingAuditLogger) {
+        let logger = FailingAuditLogger::default();
+        let sink = logger.clone();
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+
+        let router = Router::new()
+            .route("/api/v1/audit/logs", get(|| async { "audit logs" }))
+            .layer(middleware::from_fn_with_state(
+                sink,
+                |sink: FailingAuditLogger,
+                 addr: ConnectInfo<std::net::SocketAddr>,
+                 headers: axum::http::HeaderMap,
+                 request: Request,
+                 next: axum::middleware::Next| async move {
+                    let actor = headers
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|k| format!("api_key:{}", &k[..8.min(k.len())]))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let method = request.method().clone();
+                    let uri = request.uri().clone();
+                    let response = next.run(request).await;
+                    let (action, resource_type, resource_id) =
+                        parse_test_action(uri.path(), &method);
+                    let entry = AuditLogEntry {
+                        id: None,
+                        timestamp: chrono::Utc::now(),
+                        actor,
+                        actor_ip: Some(addr.ip()),
+                        action,
+                        resource_type,
+                        resource_id,
+                        details: None,
+                        status: if response.status().is_success() {
+                            AuditStatus::Success
+                        } else {
+                            AuditStatus::Failure
+                        },
+                        error_message: None,
+                        request_id: None,
+                        user_agent: None,
+                    };
+                    // Sink failure must be swallowed, not propagated.
+                    let _ = sink.log(entry).await;
+                    response
+                },
+            ))
+            .layer(middleware::from_fn_with_state(auth, security::api_key_middleware));
+
+        (router, logger)
+    }
+
+    #[test]
+    fn test_sensitive_fields_are_redacted() {
+        use predictiq_api::body_redact::redact_sensitive;
+
+        let body = r#"{
+            "password": "hunter2",
+            "api_key": "sk-live-1234567890",
+            "access_token": "eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "credit_card": "4111111111111111",
+            "email": "user@example.com",
+            "user_id": 42
+        }"#;
+        let redacted = redact_sensitive(body);
+        let v: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+
+        // A test fails if any sensitive field is no longer redacted.
+        for field in ["password", "api_key", "access_token", "credit_card", "email"] {
+            assert_eq!(
+                v[field], "[REDACTED]",
+                "sensitive field `{}` must be redacted, got {}",
+                field, v[field]
+            );
+        }
+        // Non-sensitive fields are preserved.
+        assert_eq!(v["user_id"], 42);
+        // The raw secret must never appear in the redacted output.
+        assert!(!redacted.contains("hunter2"));
+        assert!(!redacted.contains("sk-live-1234567890"));
+    }
+
+    #[test]
+    fn test_nested_sensitive_fields_are_redacted() {
+        use predictiq_api::body_redact::redact_sensitive;
+
+        let body = r#"{"user":{"password":"s3cr3t","profile":{"phone":"555-1234"}}}"#;
+        let redacted = redact_sensitive(body);
+        let v: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(v["user"]["password"], "[REDACTED]");
+        assert_eq!(v["user"]["profile"]["phone"], "[REDACTED]");
+        assert!(!redacted.contains("s3cr3t"));
+    }
+
+    #[tokio::test]
+    async fn test_audit_sink_failure_does_not_break_response() {
+        let (router, sink) = app_with_failing_sink();
+        let resp = router
+            .oneshot(request_with_key(
+                "/api/v1/audit/logs",
+                "valid-key",
+                "TestAgent/1.0",
+            ))
+            .await
+            .unwrap();
+        // Handler response is returned even though the audit sink failed.
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(sink.attempts().await, 1, "audit sink should have been attempted");
+    }
+
+    #[tokio::test]
+    async fn test_authenticated_request_records_actor_and_route() {
+        let (router, logger) = app();
+        let resp = router
+            .oneshot(request_with_key(
+                "/api/v1/admin/markets/42/resolve",
+                "valid-key",
+                "TestAgent/1.0",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let entries = logger.entries().await;
+        let entry = entries
+            .iter()
+            .find(|e| matches!(e.status, AuditStatus::Success))
+            .expect("expected a successful audit entry");
+        assert!(
+            entry.actor.starts_with("api_key:"),
+            "authenticated actor must be recorded with api_key prefix, got {}",
+            entry.actor
+        );
+        assert_eq!(entry.action, "resolve_market");
+        assert_eq!(entry.resource_type, "market");
+        assert_eq!(entry.resource_id.as_deref(), Some("42"));
+    }
+
+    #[tokio::test]
+    async fn test_unauthenticated_request_records_unknown_actor_and_route() {
+        let (router, logger) = app();
+        let req = Request::builder()
+            .uri("/api/v1/admin/markets/42/resolve")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let entries = logger.entries().await;
+        let entry = &entries[0];
+        assert_eq!(entry.actor, "unknown");
+        assert_eq!(entry.action, "resolve_market");
+        assert_eq!(entry.resource_type, "market");
+        assert_eq!(entry.resource_id.as_deref(), Some("42"));
+    }
+
     #[tokio::test]
     async fn test_unauthenticated_request_is_audited_as_failure() {
         let (router, logger) = app();
