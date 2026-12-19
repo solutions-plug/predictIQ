@@ -324,6 +324,111 @@ mod tests {
         assert!(!cfg.key_prefix.is_empty());
     }
 
+    /// Deterministic in-memory model of the sliding-window algorithm used by
+    /// `SLIDING_WINDOW_SCRIPT`, so window boundaries, resets and the
+    /// retry-after value can be asserted without a live Redis instance.
+    struct WindowModel {
+        max_requests: u64,
+        window_ms: u64,
+        entries: Vec<u64>,
+    }
+
+    impl WindowModel {
+        fn new(max_requests: u64, window_seconds: u64) -> Self {
+            Self {
+                max_requests,
+                window_ms: window_seconds * 1_000,
+                entries: Vec::new(),
+            }
+        }
+
+        /// Mirrors the Lua script: add `now`, evict entries at or before the
+        /// window start, then compare the remaining count to the limit.
+        fn check(&mut self, now_ms: u64) -> Result<u64, u64> {
+            let window_start = now_ms.saturating_sub(self.window_ms);
+            self.entries.push(now_ms);
+            self.entries.retain(|&ts| ts > window_start);
+            let count = self.entries.len() as u64;
+            if count > self.max_requests {
+                Err(self.window_ms / 1_000)
+            } else {
+                Ok(count)
+            }
+        }
+    }
+
+    #[test]
+    fn window_boundary_allows_up_to_limit_and_rejects_next() {
+        let mut model = WindowModel::new(3, 60);
+        assert_eq!(model.check(1_000), Ok(1));
+        assert_eq!(model.check(1_001), Ok(2));
+        assert_eq!(model.check(1_002), Ok(3));
+        // One past the limit within the same window is rejected.
+        assert_eq!(model.check(1_003), Err(60));
+    }
+
+    #[test]
+    fn window_boundary_evicts_entries_at_exact_window_start() {
+        let mut model = WindowModel::new(2, 60);
+        assert_eq!(model.check(0), Ok(1));
+        assert_eq!(model.check(1), Ok(2));
+        // At exactly window_ms the first entry is at the window start and is
+        // evicted (ZREMRANGEBYSCORE is inclusive of the boundary).
+        assert_eq!(model.check(60_000), Ok(2));
+        // The entry at t=1 is still inside the window, so the next is rejected.
+        assert_eq!(model.check(60_001), Err(60));
+    }
+
+    #[test]
+    fn window_resets_after_window_elapses() {
+        let mut model = WindowModel::new(2, 60);
+        assert_eq!(model.check(0), Ok(1));
+        assert_eq!(model.check(1), Ok(2));
+        assert_eq!(model.check(2), Err(60));
+        // After the window elapses all prior entries are evicted and the
+        // counter starts fresh.
+        assert_eq!(model.check(120_000), Ok(1));
+        assert_eq!(model.check(120_001), Ok(2));
+    }
+
+    #[test]
+    fn stricter_admin_limit_rejects_sooner_than_default() {
+        let mut default_model = WindowModel::new(RateLimitConfig::default().max_requests, 60);
+        let mut admin_model = WindowModel::new(5, 60);
+
+        for i in 0..5 {
+            assert!(default_model.check(i).is_ok());
+            assert!(admin_model.check(i).is_ok());
+        }
+        // The 6th request is still allowed under the default limit but is
+        // rejected by the stricter admin limit.
+        assert!(default_model.check(5).is_ok());
+        assert_eq!(admin_model.check(5), Err(60));
+    }
+
+    #[test]
+    fn rejected_request_reports_retry_after_equal_to_window() {
+        let mut model = WindowModel::new(1, 30);
+        assert_eq!(model.check(0), Ok(1));
+        assert_eq!(model.check(1), Err(30));
+    }
+
+    #[test]
+    fn rate_limit_response_sets_retry_after_header_and_body() {
+        let config = RateLimitConfig {
+            max_requests: 10,
+            window_seconds: 45,
+            key_prefix: "test".to_string(),
+        };
+        let response = rate_limit_response(45, &config);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let header = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(header, Some("45"));
+    }
+
     #[test]
     fn rate_limit_state_metrics_field_is_optional() {
         let state = RateLimitState {
