@@ -1015,3 +1015,196 @@ mod registry_cap_tests {
         assert!(PRUNE_BATCH_SIZE <= MAX_DISPUTE_VOTERS);
     }
 }
+
+/// Issue #2096: Multi-outcome tallying, duplicate voter rejection,
+/// zero-weight votes and out-of-range outcome indices.
+#[cfg(test)]
+mod vote_tally_tests {
+    use super::{cast_vote, get_tally, DataKey};
+    use crate::errors::ErrorCode;
+    use crate::modules::markets;
+    use crate::types::{ConfigKey, MarketStatus, MarketTier, OracleConfig, Vote};
+    use crate::{PredictIQ, PredictIQClient};
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        token, Address, Env, String, Vec,
+    };
+
+    fn setup() -> (Env, PredictIQClient<'static>, Address, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(PredictIQ, ());
+        let client = PredictIQClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &0);
+        (env, client, admin, contract_id)
+    }
+
+    /// StellarAssetContract has no `balance_at`, so cast_vote always takes the
+    /// fallback (lock + caller-supplied weight) path.
+    fn setup_gov_token(env: &Env, contract_id: &Address) -> Address {
+        let token_admin = Address::generate(env);
+        let token_id = env.register_stellar_asset_contract_v2(token_admin);
+        let token_address = token_id.address();
+        env.as_contract(contract_id, || {
+            env.storage()
+                .instance()
+                .set(&ConfigKey::GovernanceToken, &token_address);
+        });
+        token_address
+    }
+
+    fn create_disputed_market(
+        env: &Env,
+        client: &PredictIQClient,
+        admin: &Address,
+        contract_id: &Address,
+        num_options: u32,
+    ) -> u64 {
+        let mut options = Vec::new(env);
+        for _ in 0..num_options {
+            options.push_back(String::from_str(env, "Option"));
+        }
+        let native_token = Address::generate(env);
+        let market_id = client.create_market(
+            admin,
+            &String::from_str(env, "Tally Test"),
+            &options,
+            &1000,
+            &2000,
+            &OracleConfig {
+                oracle_address: Address::generate(env),
+                feed_id: String::from_str(
+                    env,
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                ),
+                min_responses: Some(1),
+                max_staleness_seconds: 3600,
+                max_confidence_bps: 200,
+                strike_price: None,
+            },
+            &MarketTier::Basic,
+            &native_token,
+            &0,
+            &0,
+        );
+        env.as_contract(contract_id, || {
+            let mut market = markets::get_market(env, market_id).unwrap();
+            market.status = MarketStatus::Disputed;
+            market.pending_resolution_timestamp = Some(1001);
+            market.dispute_timestamp = Some(1001);
+            market.dispute_snapshot_ledger = Some(env.ledger().sequence());
+            markets::update_market(env, market);
+        });
+        market_id
+    }
+
+    fn funded_voter(env: &Env, gov_token: &Address, amount: i128) -> Address {
+        let voter = Address::generate(env);
+        token::StellarAssetClient::new(env, gov_token).mint(&voter, &amount);
+        voter
+    }
+
+    #[test]
+    fn multi_outcome_tallies_accumulate_across_mixed_votes() {
+        let (env, client, admin, contract_id) = setup();
+        let gov_token = setup_gov_token(&env, &contract_id);
+        let market_id = create_disputed_market(&env, &client, &admin, &contract_id, 3);
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+
+        let v1 = funded_voter(&env, &gov_token, 1000);
+        let v2 = funded_voter(&env, &gov_token, 1000);
+        let v3 = funded_voter(&env, &gov_token, 1000);
+
+        env.as_contract(&contract_id, || {
+            cast_vote(&env, v1.clone(), market_id, 0, 100).unwrap();
+            cast_vote(&env, v2.clone(), market_id, 1, 250).unwrap();
+            cast_vote(&env, v3.clone(), market_id, 2, 400).unwrap();
+            // v1 revises from outcome 0 to outcome 2.
+            cast_vote(&env, v1.clone(), market_id, 2, 150).unwrap();
+
+            assert_eq!(get_tally(&env, market_id, 0), 0);
+            assert_eq!(get_tally(&env, market_id, 1), 250);
+            assert_eq!(get_tally(&env, market_id, 2), 550);
+        });
+    }
+
+    #[test]
+    fn duplicate_voter_replaces_previous_vote_instead_of_double_counting() {
+        let (env, client, admin, contract_id) = setup();
+        let gov_token = setup_gov_token(&env, &contract_id);
+        let market_id = create_disputed_market(&env, &client, &admin, &contract_id, 2);
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+
+        let voter = funded_voter(&env, &gov_token, 1000);
+
+        env.as_contract(&contract_id, || {
+            cast_vote(&env, voter.clone(), market_id, 0, 300).unwrap();
+            cast_vote(&env, voter.clone(), market_id, 0, 300).unwrap();
+
+            // Same voter, same outcome: tally must not double.
+            assert_eq!(get_tally(&env, market_id, 0), 300);
+
+            // Registry holds the voter exactly once.
+            let reg: Vec<Address> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::DisputeVoters(market_id))
+                .unwrap();
+            assert_eq!(reg.len(), 1);
+
+            let stored: Vote = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Vote(market_id, voter.clone()))
+                .unwrap();
+            assert_eq!(stored.weight, 300);
+        });
+    }
+
+    #[test]
+    fn zero_weight_vote_is_rejected() {
+        let (env, client, admin, contract_id) = setup();
+        let gov_token = setup_gov_token(&env, &contract_id);
+        let market_id = create_disputed_market(&env, &client, &admin, &contract_id, 2);
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+
+        let voter = Address::generate(&env);
+
+        let result = env.as_contract(&contract_id, || {
+            cast_vote(&env, voter.clone(), market_id, 0, 0)
+        });
+        assert_eq!(result, Err(ErrorCode::InsufficientVotingWeight));
+
+        env.as_contract(&contract_id, || {
+            assert_eq!(get_tally(&env, market_id, 0), 0);
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::Vote(market_id, voter.clone())));
+        });
+    }
+
+    #[test]
+    fn out_of_range_outcome_index_is_rejected() {
+        let (env, client, admin, contract_id) = setup();
+        let gov_token = setup_gov_token(&env, &contract_id);
+        let market_id = create_disputed_market(&env, &client, &admin, &contract_id, 2);
+        env.ledger().with_mut(|li| li.timestamp = 1001);
+
+        let voter = funded_voter(&env, &gov_token, 1000);
+
+        let result = env.as_contract(&contract_id, || {
+            cast_vote(&env, voter.clone(), market_id, 2, 100)
+        });
+        assert_eq!(result, Err(ErrorCode::InvalidOutcome));
+
+        env.as_contract(&contract_id, || {
+            assert_eq!(get_tally(&env, market_id, 2), 0);
+            assert!(!env
+                .storage()
+                .persistent()
+                .has(&DataKey::Vote(market_id, voter.clone())));
+        });
+    }
+}
