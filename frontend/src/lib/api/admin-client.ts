@@ -18,7 +18,12 @@ import { apiCache, CACHE_TTL } from './cache';
 import { reportResponseHeaders } from './deprecation';
 import { reportRateLimited } from './rateLimit';
 import { getEnvConfig } from '../env';
-import { emailTestSchema } from './requestSchemas';
+import {
+  emailTestSchema,
+  placeBetSchema,
+  createMarketSchema,
+  type CreateMarketBody,
+} from './requestSchemas';
 import type { paths, components } from './schema';
 import type { ZodType } from 'zod';
 
@@ -488,6 +493,25 @@ export const api = {
 
   getAuditStatistics: (signal?: AbortSignal) =>
     request<Record<string, unknown>>('GET', '/api/v1/audit/statistics', { signal }),
+
+  // Blockchain writes (validated locally before any fetch, #2078)
+  placeBet: (
+    body: { wallet: string; outcome: number; amount: string },
+    signal?: AbortSignal
+  ) =>
+    request<components['schemas']['AnyObject']>(
+      'POST',
+      '/api/v1/blockchain/markets/{market_id}/bets',
+      { body, bodySchema: placeBetSchema, cacheTags: [CacheTag.BLOCKCHAIN], signal }
+    ),
+
+  createMarket: (body: CreateMarketBody, signal?: AbortSignal) =>
+    request<components['schemas']['AnyObject']>('POST', '/api/v1/blockchain/markets', {
+      body,
+      bodySchema: createMarketSchema,
+      cacheTags: [CacheTag.MARKETS, CacheTag.BLOCKCHAIN],
+      signal,
+    }),
 };
 
 export interface AdminApiKey {
