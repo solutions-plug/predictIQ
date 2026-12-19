@@ -51,3 +51,66 @@ describe("buildAuthConfig error messages and isolation", () => {
     }
   });
 });
+
+describe("buildAuthConfig table-driven cases", () => {
+  const cases: Array<{
+    name: string;
+    env: NodeJS.ProcessEnv;
+    expected?: { type: "apikey"; keys: string[] };
+    error?: string;
+  }> = [
+    {
+      name: "missing credentials outside production",
+      env: {},
+      expected: undefined,
+    },
+    {
+      name: "missing credentials in production",
+      env: { NODE_ENV: "production" },
+      error: "TTS_API_KEY must be set when NODE_ENV=production",
+    },
+    {
+      name: "empty string in production",
+      env: { NODE_ENV: "production", TTS_API_KEY: "" },
+      error: "TTS_API_KEY must be set when NODE_ENV=production",
+    },
+    {
+      name: "malformed comma-only value",
+      env: { TTS_API_KEY: "," },
+      error: "TTS_API_KEY is set but contains no usable keys",
+    },
+    {
+      name: "malformed whitespace-only value",
+      env: { TTS_API_KEY: "   " },
+      error: "TTS_API_KEY is set but contains no usable keys",
+    },
+    {
+      name: "malformed empty entries only",
+      env: { TTS_API_KEY: " , , " },
+      error: "TTS_API_KEY is set but contains no usable keys",
+    },
+    {
+      name: "valid single key",
+      env: { TTS_API_KEY: "secret" },
+      expected: { type: "apikey", keys: ["secret"] },
+    },
+    {
+      name: "valid multiple keys with whitespace and empty entries",
+      env: { TTS_API_KEY: " a , b ,, c " },
+      expected: { type: "apikey", keys: ["a", "b", "c"] },
+    },
+    {
+      name: "valid production configuration",
+      env: { NODE_ENV: "production", TTS_API_KEY: "k1,k2" },
+      expected: { type: "apikey", keys: ["k1", "k2"] },
+    },
+  ];
+
+  it.each(cases)("$name", ({ env, expected, error }) => {
+    if (error) {
+      expect(() => buildAuthConfig(env)).toThrow(error);
+    } else {
+      expect(buildAuthConfig(env)).toEqual(expected);
+    }
+  });
+});

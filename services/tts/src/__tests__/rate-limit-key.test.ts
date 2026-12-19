@@ -75,6 +75,100 @@ describe("rateLimitKeyGenerator — identity derivation contract (#1940)", () =>
   });
 });
 
+describe("rateLimitKeyGenerator — table-driven derivation (#2009)", () => {
+  type Case = {
+    name: string;
+    req: unknown;
+    expected: string;
+  };
+
+  const cases: Case[] = [
+    // IPv4 client addresses
+    { name: "IPv4 loopback", req: { ip: "127.0.0.1", headers: {} }, expected: "ip:127.0.0.1" },
+    { name: "IPv4 public", req: { ip: "203.0.113.9", headers: {} }, expected: "ip:203.0.113.9" },
+    // IPv6 client addresses
+    { name: "IPv6 loopback", req: { ip: "::1", headers: {} }, expected: "ip:::1" },
+    {
+      name: "IPv6 full form",
+      req: { ip: "2001:db8:85a3:0:0:8a2e:370:7334", headers: {} },
+      expected: "ip:2001:db8:85a3:0:0:8a2e:370:7334",
+    },
+    {
+      name: "IPv6 compressed form",
+      req: { ip: "2001:db8::1", headers: {} },
+      expected: "ip:2001:db8::1",
+    },
+    {
+      name: "IPv4-mapped IPv6",
+      req: { ip: "::ffff:192.0.2.128", headers: {} },
+      expected: "ip:::ffff:192.0.2.128",
+    },
+    // Missing / malformed identifiers
+    { name: "missing ip", req: { headers: {} }, expected: "ip:unknown" },
+    { name: "undefined ip", req: { ip: undefined, headers: {} }, expected: "ip:unknown" },
+    { name: "null ip", req: { ip: null, headers: {} }, expected: "ip:unknown" },
+    { name: "empty ip", req: { ip: "", headers: {} }, expected: "ip:" },
+    {
+      name: "malformed ip string is passed through verbatim",
+      req: { ip: "not-an-ip", headers: {} },
+      expected: "ip:not-an-ip",
+    },
+    {
+      name: "malformed forwarded header is ignored (only req.ip counts)",
+      req: { ip: "198.51.100.4", headers: { "x-forwarded-for": "garbage, , ," } },
+      expected: "ip:198.51.100.4",
+    },
+    {
+      name: "malformed forwarded header with missing req.ip falls back to unknown",
+      req: { headers: { "x-forwarded-for": "garbage, , ," } },
+      expected: "ip:unknown",
+    },
+    // Trust-proxy enabled: Express has already resolved req.ip from XFF
+    {
+      name: "trust proxy enabled: req.ip resolved from X-Forwarded-For",
+      req: { ip: "203.0.113.7", headers: { "x-forwarded-for": "203.0.113.7" } },
+      expected: "ip:203.0.113.7",
+    },
+    {
+      name: "trust proxy enabled: multi-hop XFF resolved to client",
+      req: {
+        ip: "198.51.100.1",
+        headers: { "x-forwarded-for": "198.51.100.1, 10.0.0.1, 10.0.0.2" },
+      },
+      expected: "ip:198.51.100.1",
+    },
+    {
+      name: "trust proxy enabled: IPv6 client resolved from X-Forwarded-For",
+      req: { ip: "2001:db8::42", headers: { "x-forwarded-for": "2001:db8::42" } },
+      expected: "ip:2001:db8::42",
+    },
+    // Trust-proxy disabled: req.ip is the socket peer, XFF must not be used
+    {
+      name: "trust proxy disabled: X-Forwarded-For ignored, socket peer used",
+      req: { ip: "10.0.0.5", headers: { "x-forwarded-for": "203.0.113.7" } },
+      expected: "ip:10.0.0.5",
+    },
+    {
+      name: "trust proxy disabled: X-Real-IP ignored, socket peer used",
+      req: { ip: "10.0.0.6", headers: { "x-real-ip": "203.0.113.8" } },
+      expected: "ip:10.0.0.6",
+    },
+  ];
+
+  it.each(cases)("$name", ({ req, expected }) => {
+    expect(rateLimitKeyGenerator(req as Request)).toBe(expected);
+  });
+
+  it("derives distinct keys for distinct IPv4 and IPv6 clients", () => {
+    const keys = new Set(
+      ["1.1.1.1", "2.2.2.2", "::1", "2001:db8::1", "::ffff:192.0.2.128"].map((ip) =>
+        rateLimitKeyGenerator(mockRequest(ip))
+      )
+    );
+    expect(keys.size).toBe(5);
+  });
+});
+
 describe("Express rate limiter — rotating Authorization header", () => {
   it("still enforces the limit when the caller rotates a fake Authorization header per request", async () => {
     const limiter = rateLimit({
