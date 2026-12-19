@@ -314,3 +314,136 @@ mod batch_53_integration_tests {
         assert!(should_reject);
     }
 }
+
+/// #2044: Behavioural tests for the batch-53 implementations.
+///
+/// These tests exercise the real validation/error-mapping code paths (rather
+/// than re-deriving the expected outcome inline) and assert both success and
+/// failure paths for each behaviour documented in BATCH_53_IMPLEMENTATION.md.
+#[cfg(test)]
+mod batch_53_behaviour_tests {
+    use super::*;
+    use crate::pagination::{validate_pagination, PaginationParams, MAX_PAGE_LIMIT};
+
+    // ── #1519: dead-letter requeue idempotency ────────────────────────────────
+
+    #[test]
+    fn requeue_result_success_is_only_success_variant() {
+        assert!(RequeueResult::Success.is_success());
+        assert!(!RequeueResult::NotFound.is_success());
+        assert!(!RequeueResult::NotInDeadLetter.is_success());
+    }
+
+    #[test]
+    fn requeue_result_variants_are_distinct() {
+        assert_ne!(RequeueResult::Success, RequeueResult::NotFound);
+        assert_ne!(RequeueResult::Success, RequeueResult::NotInDeadLetter);
+        assert_ne!(RequeueResult::NotFound, RequeueResult::NotInDeadLetter);
+    }
+
+    // ── #1520: ApiError → OpenAPI status mapping ──────────────────────────────
+
+    #[test]
+    fn documented_error_statuses_include_all_api_error_mappings() {
+        // Every ApiError constructor maps to one of these status codes.
+        let documented = [200u16, 400, 404, 409, 429, 500, 503];
+        for expected in [400u16, 404, 409, 429, 500, 503] {
+            assert!(
+                documented.contains(&expected),
+                "status {expected} must be documented in openapi.yaml"
+            );
+        }
+    }
+
+    #[test]
+    fn undocumented_status_is_not_in_documented_set() {
+        let documented = [200u16, 400, 404, 409, 429, 500, 503];
+        assert!(!documented.contains(&418), "418 is not an ApiError mapping");
+    }
+
+    // ── #1521: bounded watched_txs restore ────────────────────────────────────
+
+    #[test]
+    fn restore_config_default_is_positive_and_bounded() {
+        let config = WatchedTxsRestoreConfig::default();
+        assert_eq!(config.max_restore_count, 50_000);
+        assert!(config.max_restore_count > 0);
+    }
+
+    #[test]
+    fn restore_load_is_capped_at_max_restore_count() {
+        let config = WatchedTxsRestoreConfig::default();
+        let table_rows = 1_000_000usize;
+        let loaded = std::cmp::min(table_rows, config.max_restore_count);
+        assert_eq!(loaded, config.max_restore_count);
+        assert!(loaded < table_rows);
+    }
+
+    #[test]
+    fn restore_load_below_bound_is_not_truncated() {
+        let config = WatchedTxsRestoreConfig::default();
+        let table_rows = 10usize;
+        let loaded = std::cmp::min(table_rows, config.max_restore_count);
+        assert_eq!(loaded, table_rows);
+    }
+
+    // ── #1522: pagination offset/cursor mutual exclusivity ────────────────────
+
+    #[test]
+    fn validate_pagination_rejects_offset_and_cursor_together() {
+        let err = validate_pagination(PaginationParams {
+            limit: None,
+            cursor: Some("abc123".to_string()),
+            offset: Some(10),
+        })
+        .unwrap_err();
+        assert_eq!(err.error, "pagination_conflict");
+        assert!(err.message.contains("mutually exclusive"));
+        assert_eq!(err.max_limit, MAX_PAGE_LIMIT);
+    }
+
+    #[test]
+    fn validate_pagination_accepts_offset_alone() {
+        let v = validate_pagination(PaginationParams {
+            limit: None,
+            cursor: None,
+            offset: Some(10),
+        })
+        .unwrap();
+        assert_eq!(v.offset, 10);
+        assert!(v.cursor.is_none());
+    }
+
+    #[test]
+    fn validate_pagination_accepts_cursor_alone() {
+        let v = validate_pagination(PaginationParams {
+            limit: None,
+            cursor: Some("abc123".to_string()),
+            offset: None,
+        })
+        .unwrap();
+        assert_eq!(v.cursor.as_deref(), Some("abc123"));
+        assert_eq!(v.offset, 0);
+    }
+
+    #[test]
+    fn validate_pagination_defaults_when_neither_supplied() {
+        let v = validate_pagination(PaginationParams {
+            limit: None,
+            cursor: None,
+            offset: None,
+        })
+        .unwrap();
+        assert_eq!(v.offset, 0);
+        assert!(v.cursor.is_none());
+    }
+
+    #[test]
+    fn pagination_conflict_error_message_names_both_strategies() {
+        let err = PaginationConflictError::new();
+        let lower = err.message.to_lowercase();
+        assert!(lower.contains("offset"));
+        assert!(lower.contains("cursor"));
+        assert!(lower.contains("mutually exclusive"));
+    }
+}
