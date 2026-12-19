@@ -340,6 +340,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "024_drop_audit_logs",
         sql: include_str!("../database/migrations/024_drop_audit_logs.sql"),
     },
+    Migration {
+        version: "025",
+        name: "025_waitlist_converted_at_guard",
+        sql: include_str!("../database/migrations/025_waitlist_converted_at_guard.sql"),
+    },
 ];
 
 // ---------------------------------------------------------------------------
