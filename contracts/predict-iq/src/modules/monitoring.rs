@@ -123,6 +123,164 @@ mod tests {
         Address, Env,
     };
 
+    /// Shared setup helper (mirrors the pattern used in
+    /// `property_invariants_test.rs`): builds a fresh Env with a fixed
+    /// timestamp so observation values are deterministic.
+    fn setup() -> Env {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_000);
+        e
+    }
+
+    fn error_count(e: &Env) -> u32 {
+        e.storage()
+            .instance()
+            .get(&DataKey::ErrorCount)
+            .unwrap_or(0)
+    }
+
+    fn last_observation(e: &Env) -> u64 {
+        e.storage()
+            .instance()
+            .get(&DataKey::LastObservation)
+            .unwrap_or(0)
+    }
+
+    fn breaker_state(e: &Env) -> Option<crate::types::CircuitBreakerState> {
+        e.storage()
+            .instance()
+            .get(&crate::types::ConfigKey::CircuitBreakerState)
+    }
+
+    #[test]
+    fn track_error_increments_counter_and_records_observation() {
+        let e = setup();
+
+        assert_eq!(error_count(&e), 0);
+        assert_eq!(last_observation(&e), 0);
+
+        e.ledger().set_timestamp(1_111);
+        track_error(&e);
+        assert_eq!(error_count(&e), 1);
+        assert_eq!(last_observation(&e), 1_111);
+
+        e.ledger().set_timestamp(2_222);
+        track_error(&e);
+        assert_eq!(error_count(&e), 2);
+        assert_eq!(last_observation(&e), 2_222);
+
+        e.ledger().set_timestamp(3_333);
+        track_error(&e);
+        assert_eq!(error_count(&e), 3);
+        assert_eq!(last_observation(&e), 3_333);
+    }
+
+    #[test]
+    fn threshold_not_reached_at_ten_errors() {
+        let e = setup();
+
+        for _ in 0..10 {
+            track_error(&e);
+        }
+
+        assert_eq!(error_count(&e), 10);
+        assert_eq!(breaker_state(&e), None);
+    }
+
+    #[test]
+    fn threshold_trips_above_ten_errors() {
+        let e = setup();
+
+        for _ in 0..10 {
+            track_error(&e);
+        }
+        assert_eq!(breaker_state(&e), None);
+
+        track_error(&e);
+        assert_eq!(error_count(&e), 11);
+        assert_eq!(
+            breaker_state(&e),
+            Some(crate::types::CircuitBreakerState::Open)
+        );
+
+        let events_debug = format!("{:?}", e.events().all());
+        assert!(events_debug.contains("cb_auto"));
+        assert!(events_debug.contains("11"));
+    }
+
+    #[test]
+    fn threshold_stays_open_for_further_errors() {
+        let e = setup();
+
+        for _ in 0..15 {
+            track_error(&e);
+        }
+
+        assert_eq!(error_count(&e), 15);
+        assert_eq!(
+            breaker_state(&e),
+            Some(crate::types::CircuitBreakerState::Open)
+        );
+    }
+
+    #[test]
+    fn reset_after_alert_clears_counters_and_emits_event() {
+        let e = setup();
+
+        for _ in 0..11 {
+            track_error(&e);
+        }
+        assert_eq!(error_count(&e), 11);
+        assert_eq!(
+            breaker_state(&e),
+            Some(crate::types::CircuitBreakerState::Open)
+        );
+
+        reset_monitoring(&e);
+
+        assert_eq!(error_count(&e), 0);
+        assert_eq!(last_observation(&e), 0);
+
+        let events_debug = format!("{:?}", e.events().all());
+        assert!(events_debug.contains("mon_reset"));
+        assert!(events_debug.contains("11"));
+        assert!(events_debug.contains("1000"));
+    }
+
+    #[test]
+    fn track_storage_count_below_threshold_emits_no_alert() {
+        let e = setup();
+
+        let count = track_storage_count(&e);
+        assert_eq!(count, 0);
+        assert!(count < STORAGE_ALERT_THRESHOLD);
+        assert!(e.events().all().is_empty());
+    }
+
+    #[test]
+    fn storage_alert_threshold_boundary() {
+        let e = setup();
+
+        // Populate persistent storage up to just below the threshold.
+        for i in 0..(STORAGE_ALERT_THRESHOLD - 1) {
+            e.storage().persistent().set(&i, &i);
+        }
+
+        let below = track_storage_count(&e);
+        assert_eq!(below, STORAGE_ALERT_THRESHOLD - 1);
+        assert!(e.events().all().is_empty());
+
+        // One more entry reaches the threshold exactly and emits the alert.
+        e.storage()
+            .persistent()
+            .set(&(STORAGE_ALERT_THRESHOLD - 1), &0u32);
+        let at = track_storage_count(&e);
+        assert_eq!(at, STORAGE_ALERT_THRESHOLD);
+
+        let events_debug = format!("{:?}", e.events().all());
+        assert!(events_debug.contains("storage"));
+    }
+
     #[test]
     fn reset_monitoring_clears_error_trackers() {
         let e = Env::default();
