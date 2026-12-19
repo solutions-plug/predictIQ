@@ -383,3 +383,128 @@ fn test_reputation_based_deposit_waiver() {
     let market = client.get_market(&market_id).unwrap();
     assert_eq!(market.creation_deposit, 0);
 }
+
+/// Create a market configured for multi-oracle resolution (min_responses = 2).
+fn create_multi_oracle_market(
+    client: &PredictIQClient,
+    env: &Env,
+    creator: &Address,
+    token: &Address,
+) -> u64 {
+    let options = Vec::from_array(
+        env,
+        [String::from_str(env, "Yes"), String::from_str(env, "No")],
+    );
+
+    let oracle_config = predict_iq::types::OracleConfig {
+        oracle_address: Address::generate(env),
+        feed_id: String::from_str(
+            env,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        min_responses: Some(2),
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+
+    client.create_market(
+        creator,
+        &String::from_str(env, "Multi-Oracle Market"),
+        &options,
+        &(env.ledger().timestamp() + 1000),
+        &(env.ledger().timestamp() + 2000),
+        &oracle_config,
+        &predict_iq::types::MarketTier::Basic,
+        token,
+        &0,
+        &0,
+    )
+}
+
+#[test]
+fn test_multi_oracle_agreement_resolves_to_consensus_outcome() {
+    let (env, client, admin, token) = setup_with_token();
+
+    env.ledger().with_mut(|li| li.timestamp = 1000);
+
+    let market_id = create_multi_oracle_market(&client, &env, &admin, &token);
+
+    // Both outcomes must carry stake so the resolved outcome is payable.
+    let user1 = Address::generate(&env);
+    let user2 = Address::generate(&env);
+    let token_client = token::StellarAssetClient::new(&env, &token);
+    token_client.mint(&user1, &10_000);
+    token_client.mint(&user2, &10_000);
+    client.place_bet(&user1, &market_id, &0, &1_000, &token, &None);
+    client.place_bet(&user2, &market_id, &1, &1_000, &token, &None);
+
+    // Two oracles agree on outcome 1.
+    client.set_oracle_result(&market_id, &0, &1);
+    client.set_oracle_result(&market_id, &1, &1);
+
+    env.ledger().with_mut(|li| li.timestamp = 3000);
+
+    // Staleness check passes: both configured oracles reported recently.
+    assert!(client.try_validate_oracle_staleness(&market_id).is_ok());
+
+    client.attempt_oracle_resolution(&market_id);
+
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(
+        market.status,
+        predict_iq::types::MarketStatus::PendingResolution
+    );
+    // Consensus outcome matches the oracle policy (majority of both oracles).
+    assert_eq!(market.winning_outcome, Some(1));
+
+    // Finalize after the dispute window and confirm the resolved outcome sticks.
+    env.ledger().with_mut(|li| li.timestamp = 3000 + 259_200);
+    client.finalize_resolution(&market_id);
+
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, predict_iq::types::MarketStatus::Resolved);
+    assert_eq!(market.winning_outcome, Some(1));
+}
+
+#[test]
+fn test_multi_oracle_stale_oracle_triggers_fallback_path() {
+    let (env, client, admin, token) = setup_with_token();
+
+    env.ledger().with_mut(|li| li.timestamp = 1000);
+
+    let market_id = create_multi_oracle_market(&client, &env, &admin, &token);
+
+    let user1 = Address::generate(&env);
+    let user2 = Address::generate(&env);
+    let token_client = token::StellarAssetClient::new(&env, &token);
+    token_client.mint(&user1, &10_000);
+    token_client.mint(&user2, &10_000);
+    client.place_bet(&user1, &market_id, &0, &1_000, &token, &None);
+    client.place_bet(&user2, &market_id, &1, &1_000, &token, &None);
+
+    // Oracle 0 reports at t=1000, oracle 1 reports later at t=2000.
+    client.set_oracle_result(&market_id, &0, &0);
+    env.ledger().with_mut(|li| li.timestamp = 2000);
+    client.set_oracle_result(&market_id, &1, &0);
+
+    // Advance past max_staleness_seconds (3600) for oracle 0 only.
+    env.ledger().with_mut(|li| li.timestamp = 5000);
+
+    // Staleness validation fails, so the oracle path cannot be used.
+    assert_eq!(
+        client.try_validate_oracle_staleness(&market_id),
+        Err(Ok(predict_iq::errors::ErrorCode::StalePrice))
+    );
+    assert_eq!(
+        client.try_attempt_oracle_resolution(&market_id),
+        Err(Ok(predict_iq::errors::ErrorCode::StalePrice))
+    );
+
+    // Fallback path: admin resolves the market manually.
+    client.resolve_market(&market_id, &0);
+
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, predict_iq::types::MarketStatus::Resolved);
+    assert_eq!(market.winning_outcome, Some(0));
+}

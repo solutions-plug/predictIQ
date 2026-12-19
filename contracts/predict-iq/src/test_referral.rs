@@ -350,3 +350,45 @@ fn test_multi_token_referral_rewards_separation() {
     let result2 = client.try_claim_referral_rewards(&user_a, &token_address); // already claimed
     assert_eq!(result2, Err(Ok(crate::errors::ErrorCode::InsufficientBalance)));
 }
+
+#[test]
+fn test_self_referral_rejected_and_rewards_unchanged() {
+    let (env, client, user_a, user_b, token_address, _contract_id) = setup_test();
+
+    let oracle = Address::generate(&env);
+    let mut options = Vec::new(&env);
+    options.push_back(String::from_str(&env, "Yes"));
+    options.push_back(String::from_str(&env, "No"));
+
+    let market_id = client.create_market(
+        &user_a,
+        &String::from_str(&env, "Test Market"),
+        &options,
+        &(env.ledger().timestamp() + 1000),
+        &(env.ledger().timestamp() + 2000),
+        &types::OracleConfig {
+            oracle_address: oracle,
+            feed_id: String::from_str(&env, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            min_responses: 1,
+            max_staleness_seconds: 300,
+            max_confidence_bps: 200,
+            strike_price: None,
+        },
+        &token_address,
+    );
+
+    // Self-referral must be rejected with InvalidReferrer.
+    let result = client.try_place_bet(
+        &user_b,
+        &market_id,
+        &0,
+        &1000,
+        &token_address,
+        &Some(user_b.clone()),
+    );
+    assert_eq!(result, Err(Ok(crate::errors::ErrorCode::InvalidReferrer)));
+
+    // No reward balance was credited to the self-referrer.
+    let claim = client.try_claim_referral_rewards(&user_b, &token_address);
+    assert_eq!(claim, Err(Ok(crate::errors::ErrorCode::InsufficientBalance)));
+}

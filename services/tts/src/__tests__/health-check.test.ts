@@ -5,6 +5,7 @@ import {
   HealthChecker,
   MAX_QUEUE_DEPTH,
   createHealthCheckHandler,
+  createLivenessHandler,
   createReadinessHandler,
 } from "../HealthCheck";
 
@@ -101,5 +102,209 @@ describe("HealthChecker (contract: services/tts/HEALTH_CHECK.md)", () => {
     const body = bad.json.mock.calls[0][0];
     expect(body.status).toBe("not_ready");
     expect(body.message).toContain("circuitBreaker_google");
+  });
+});
+
+describe("HealthChecker dependency probes (mocked clients)", () => {
+  let dir: string;
+  let fetchSpy: jest.SpyInstance;
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), "tts-health-dep-"));
+    fetchSpy = jest.spyOn(global, "fetch" as any);
+  });
+  afterEach(async () => {
+    fetchSpy.mockRestore();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  const elevenlabsConfig = () => ({
+    outputDir: dir,
+    elevenlabs: { apiKey: "valid-looking-api-key-1234" },
+  });
+
+  it("ElevenLabs probe 200 -> healthy, HTTP 200, elevenlabs check ok", async () => {
+    fetchSpy.mockResolvedValue({ ok: true, status: 200 } as any);
+    const checker = new HealthChecker(elevenlabsConfig() as any, makeService());
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "https://api.elevenlabs.io/v1/user",
+      expect.objectContaining({ method: "GET" }),
+    );
+    expect(res.status).toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("healthy");
+    expect(body.checks.elevenlabs.status).toBe("ok");
+    expect(typeof body.checks.elevenlabs.latency).toBe("number");
+  });
+
+  it("ElevenLabs probe 401 -> unhealthy, HTTP 503, key rejected", async () => {
+    fetchSpy.mockResolvedValue({ ok: false, status: 401 } as any);
+    const checker = new HealthChecker(elevenlabsConfig() as any, makeService());
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.elevenlabs.status).toBe("error");
+    expect(body.checks.elevenlabs.message).toContain("401");
+    expect(body.message).toContain("elevenlabs");
+  });
+
+  it("ElevenLabs probe non-401 failure (503) -> degraded, HTTP 503, warning", async () => {
+    fetchSpy.mockResolvedValue({ ok: false, status: 503 } as any);
+    const checker = new HealthChecker(elevenlabsConfig() as any, makeService());
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("degraded");
+    expect(body.checks.elevenlabs.status).toBe("warning");
+    expect(body.checks.elevenlabs.message).toContain("503");
+    expect(body.message).toContain("Service is degraded");
+  });
+
+  it("ElevenLabs probe network error -> unhealthy, HTTP 503, unreachable", async () => {
+    fetchSpy.mockRejectedValue(new TypeError("Failed to fetch"));
+    const checker = new HealthChecker(elevenlabsConfig() as any, makeService());
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.elevenlabs.status).toBe("error");
+    expect(body.checks.elevenlabs.message).toContain("unreachable");
+  });
+
+  it("ElevenLabs probe timeout (abort) -> unhealthy, HTTP 503", async () => {
+    fetchSpy.mockRejectedValue(Object.assign(new Error("aborted"), { name: "AbortError" }));
+    const checker = new HealthChecker(elevenlabsConfig() as any, makeService());
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.elevenlabs.status).toBe("error");
+    expect(body.checks.elevenlabs.message).toContain("ElevenLabs unreachable");
+  });
+
+  it("Google inline credentials valid -> healthy, HTTP 200", async () => {
+    const checker = new HealthChecker(
+      {
+        outputDir: dir,
+        google: { credentials: { project_id: "p", private_key: "k" } },
+      } as any,
+      makeService(),
+    );
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("healthy");
+    expect(body.checks.google.status).toBe("ok");
+  });
+
+  it("Google credentials missing required fields -> unhealthy, HTTP 503", async () => {
+    const checker = new HealthChecker(
+      { outputDir: dir, google: { credentials: { project_id: "p" } } } as any,
+      makeService(),
+    );
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.google.status).toBe("error");
+    expect(body.checks.google.message).toContain("missing required fields");
+  });
+
+  it("Google key file missing -> unhealthy, HTTP 503, invalid key file", async () => {
+    const checker = new HealthChecker(
+      { outputDir: dir, google: { keyFilename: path.join(dir, "nope.json") } } as any,
+      makeService(),
+    );
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.google.status).toBe("error");
+    expect(body.checks.google.message).toContain("key file invalid");
+  });
+
+  it("Google key file valid JSON with required fields -> healthy, HTTP 200", async () => {
+    const keyFile = path.join(dir, "google-key.json");
+    await fs.writeFile(keyFile, JSON.stringify({ project_id: "p", private_key: "k" }));
+    const checker = new HealthChecker(
+      { outputDir: dir, google: { keyFilename: keyFile } } as any,
+      makeService(),
+    );
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("healthy");
+    expect(body.checks.google.status).toBe("ok");
+  });
+
+  it("unwritable output directory -> unhealthy, HTTP 503, outputDirectory error", async () => {
+    const checker = new HealthChecker(
+      { outputDir: path.join(dir, "missing", "\0bad") } as any,
+      makeService(),
+    );
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.outputDirectory.status).toBe("error");
+    expect(body.message).toContain("outputDirectory");
+  });
+
+  it("queue over capacity -> unhealthy, HTTP 503, jobQueueDepth error", async () => {
+    const jobs = new Array(MAX_QUEUE_DEPTH).fill({});
+    const checker = new HealthChecker({ outputDir: dir } as any, makeService({ jobs }));
+    const res = mockRes();
+    await createHealthCheckHandler(checker)({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("unhealthy");
+    expect(body.checks.jobQueueDepth.status).toBe("error");
+    expect(body.checks.jobQueueDepth.message).toContain("exceeded limit");
+  });
+
+  it("readiness with half-open breaker -> 200 ready with warning check", async () => {
+    const svc = makeService({
+      breakers: { elevenlabs: { state: "halfOpen", failures: 2, successes: 0 } },
+    });
+    const res = mockRes();
+    await createReadinessHandler(new HealthChecker({ outputDir: dir } as any, svc))({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("ready");
+    expect(body.checks.circuitBreaker_elevenlabs.status).toBe("warning");
+  });
+
+  it("liveness handler -> 200 alive payload", async () => {
+    const res = mockRes();
+    await createLivenessHandler(new HealthChecker({ outputDir: dir } as any, makeService()))({}, res);
+
+    expect(res.status).toHaveBeenCalledWith(200);
+    const body = res.json.mock.calls[0][0];
+    expect(body.status).toBe("alive");
+    expect(typeof body.timestamp).toBe("string");
   });
 });

@@ -39,8 +39,10 @@ export default function () {
   
   responseTime.add(res.timings.duration);
   
+  const expectedStatus = endpoint.name === 'market_detail' ? [200, 404] : [200];
+
   check(res, {
-    'status is 200 or 404': (r) => r.status === 200 || r.status === 404,
+    'status is expected': (r) => expectedStatus.includes(r.status),
   }) || errorRate.add(1);
   
   sleep(randomIntBetween(1, 2));

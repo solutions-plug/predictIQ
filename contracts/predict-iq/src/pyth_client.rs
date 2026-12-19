@@ -142,3 +142,131 @@ pub fn price_above_strike(price: &Price, strike_price: i64) -> Option<bool> {
 
     Some(scaled_pyth > scaled_strike)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::errors::ErrorCode;
+    use crate::modules::oracles::{validate_price, PythPrice};
+    use crate::types::OracleConfig;
+    use soroban_sdk::{testutils::Ledger as _, Address, Env, String};
+
+    fn price(price: i64, expo: i32) -> Price {
+        Price {
+            price,
+            conf: 0,
+            expo,
+            publish_time: 0,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Exponent conversion
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn negative_exponent_scales_price_down() {
+        // 5_000_000 * 10^-2 == 50_000.00
+        let p = price(5_000_000, -2);
+        assert_eq!(price_above_strike(&p, 49_999), Some(true));
+        assert_eq!(price_above_strike(&p, 50_000), Some(false));
+        assert_eq!(price_above_strike(&p, 50_001), Some(false));
+    }
+
+    #[test]
+    fn zero_exponent_compares_raw_price() {
+        let p = price(100, 0);
+        assert_eq!(price_above_strike(&p, 99), Some(true));
+        assert_eq!(price_above_strike(&p, 100), Some(false));
+        assert_eq!(price_above_strike(&p, 101), Some(false));
+    }
+
+    #[test]
+    fn positive_exponent_scales_price_up() {
+        // 5 * 10^2 == 500
+        let p = price(5, 2);
+        assert_eq!(price_above_strike(&p, 499), Some(true));
+        assert_eq!(price_above_strike(&p, 500), Some(false));
+        assert_eq!(price_above_strike(&p, 501), Some(false));
+    }
+
+    #[test]
+    fn negative_price_with_negative_exponent() {
+        let p = price(-5_000_000, -2);
+        assert_eq!(price_above_strike(&p, -50_001), Some(true));
+        assert_eq!(price_above_strike(&p, -50_000), Some(false));
+    }
+
+    #[test]
+    fn exponent_conversion_overflow_returns_none() {
+        // 10^39 overflows i128 when multiplied by a non-zero price.
+        let p = price(1, 39);
+        assert_eq!(price_above_strike(&p, 0), None);
+        // 10^38 fits in i128.
+        let p = price(1, 38);
+        assert_eq!(price_above_strike(&p, 0), Some(true));
+    }
+
+    // -----------------------------------------------------------------------
+    // Stale-price rejection
+    // -----------------------------------------------------------------------
+
+    fn config(e: &Env, max_staleness: u64) -> OracleConfig {
+        OracleConfig {
+            oracle_address: Address::generate(e),
+            feed_id: String::from_str(e, "feed"),
+            min_responses: Some(1),
+            max_staleness_seconds: max_staleness,
+            max_confidence_bps: 10_000,
+            strike_price: None,
+        }
+    }
+
+    fn pyth_price(publish_time: i64) -> PythPrice {
+        PythPrice {
+            price: 1_000,
+            conf: 0,
+            expo: -2,
+            publish_time,
+        }
+    }
+
+    #[test]
+    fn fresh_price_is_accepted() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_000);
+        let cfg = config(&e, 60);
+        assert_eq!(validate_price(&e, &pyth_price(1_000), &cfg), Ok(()));
+    }
+
+    #[test]
+    fn price_at_exact_staleness_boundary_is_accepted() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_060);
+        let cfg = config(&e, 60);
+        // age == max_staleness is not stale.
+        assert_eq!(validate_price(&e, &pyth_price(1_000), &cfg), Ok(()));
+    }
+
+    #[test]
+    fn price_one_second_past_staleness_boundary_is_rejected() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_061);
+        let cfg = config(&e, 60);
+        assert_eq!(
+            validate_price(&e, &pyth_price(1_000), &cfg),
+            Err(ErrorCode::StalePrice)
+        );
+    }
+
+    #[test]
+    fn negative_publish_time_is_rejected() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_000);
+        let cfg = config(&e, 60);
+        assert_eq!(
+            validate_price(&e, &pyth_price(-1), &cfg),
+            Err(ErrorCode::InvalidTimestamp)
+        );
+    }
+}

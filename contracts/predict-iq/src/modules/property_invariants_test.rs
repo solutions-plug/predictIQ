@@ -6,6 +6,24 @@
 //!      never go backwards (Active → Resolved ✓, Resolved → Active ✗)
 //!   3. Payout conservation: after resolution, total claims ≤ total_staked
 //!      (fees mean ≤, not ==)
+//!
+//! # Shrinking bounds
+//!
+//! Every strategy in this module is deliberately bounded so that a failing
+//! case shrinks to a small, readable input instead of a huge one:
+//!
+//!   * Bet sequences (`arb_bet_sequence`): 1..=8 bets, each amount in
+//!     `1..=10_000`, each outcome in `0..=1`.
+//!   * Cancelled-market / refund sequences: 0..=4 and 1..=6 bets, amounts in
+//!     `1..=5_000` and `1..=10_000` respectively.
+//!   * `total_staked` non-negativity: 1..=10 bets, amounts in `1..=50_000`.
+//!   * Guardian sets: at most `MAX_GUARDIANS` (8) guardians, each with voting
+//!     power in `1..=MAX_GUARDIAN_POWER` (`u32::MAX / 4`). The overflowing-sum
+//!     strategy uses 4..=8 guardians so that a `u32` overflow is reachable
+//!     while the set stays small enough to print in a failure message.
+//!
+//! The meta-tests at the bottom of this file assert these bounds directly, so
+//! that a change to a strategy cannot silently widen the shrink space.
 #![cfg(test)]
 
 use crate::types::{MarketStatus, MarketTier, OracleConfig};
@@ -403,4 +421,132 @@ proptest! {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Meta-tests — the generators respect the documented shrinking bounds
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #[test]
+    fn meta_arb_bet_sequence_respects_bounds(bets in arb_bet_sequence()) {
+        prop_assert!(
+            (1..=8).contains(&bets.len()),
+            "bet sequence length out of bounds: {}",
+            bets.len()
+        );
+        for (outcome, amount) in &bets {
+            prop_assert!(*outcome <= 1, "outcome out of bounds: {outcome}");
+            prop_assert!(
+                (1..=10_000).contains(amount),
+                "bet amount out of bounds: {amount}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn meta_guardian_strategies_respect_bounds(
+        (dup_powers, dup_index) in arb_guardian_set_with_duplicate(),
+        (zero_powers, zero_index) in arb_guardian_set_with_zero_power(),
+        overflow_powers in arb_guardian_set_overflowing_sum(),
+    ) {
+        for powers in [&dup_powers, &zero_powers] {
+            prop_assert!(
+                (1..=MAX_GUARDIANS).contains(&powers.len()),
+                "guardian set length out of bounds: {}",
+                powers.len()
+            );
+            for p in powers.iter() {
+                prop_assert!(
+                    (1..=MAX_GUARDIAN_POWER).contains(p),
+                    "guardian power out of bounds: {p}"
+                );
+            }
+        }
+        prop_assert!(dup_index < dup_powers.len(), "duplicate index out of bounds");
+        prop_assert!(zero_index < zero_powers.len(), "zero index out of bounds");
+
+        prop_assert!(
+            (4..=MAX_GUARDIANS).contains(&overflow_powers.len()),
+            "overflowing guardian set length out of bounds: {}",
+            overflow_powers.len()
+        );
+        for p in overflow_powers.iter() {
+            prop_assert!(
+                (1..=MAX_GUARDIAN_POWER).contains(p),
+                "guardian power out of bounds: {p}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Negative test — the conservation assertion must fail on a mismatched sum
+// ---------------------------------------------------------------------------
+
+#[test]
+#[should_panic(expected = "stake conservation violated")]
+fn negative_stake_conservation_assertion_fails_on_mismatch() {
+    let (env, client, admin) = setup_env();
+    let (market_id, token) = create_two_option_market(&env, &client, &admin, 1_000, 2_000);
+
+    env.ledger().set_timestamp(0);
+
+    let user = Address::generate(&env);
+    soroban_sdk::testutils::StellarAssetContract::new(token.clone(), &env).mint(&user, &1_000i128);
+    client.place_bet(&user, &market_id, &0, &1_000, &token, &None);
+
+    // Conservation holds for the real market state.
+    assert_stake_conservation(&env, &client, market_id);
+
+    // A mismatched stake sum must trip the assertion.
+    let market = client.get_market(&market_id).unwrap();
+    let outcome_sum: i128 = (0..10u32)
+        .map(|o| client.get_outcome_stake(&market_id, &o))
+        .sum();
+    assert_eq!(
+        outcome_sum + 1,
+        market.total_staked,
+        "stake conservation violated: sum(outcome_stakes)={} != total_staked={}",
+        outcome_sum + 1,
+        market.total_staked
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Negative test — Resolved → Active is rejected
+// ---------------------------------------------------------------------------
+
+#[test]
+fn negative_resolved_market_cannot_return_to_active() {
+    let (env, client, admin) = setup_env();
+    let (market_id, token) = create_two_option_market(&env, &client, &admin, 1_000, 2_000);
+
+    env.ledger().set_timestamp(0);
+
+    let user = Address::generate(&env);
+    soroban_sdk::testutils::StellarAssetContract::new(token.clone(), &env).mint(&user, &1_000i128);
+    client.place_bet(&user, &market_id, &0, &1_000, &token, &None);
+
+    client.resolve_market(&market_id, &0);
+    assert_eq!(
+        client.get_market(&market_id).unwrap().status,
+        MarketStatus::Resolved,
+        "market must be Resolved"
+    );
+
+    // Re-resolving a terminal market must be rejected, so it can never be
+    // driven back to Active.
+    let result = client.try_resolve_market(&market_id, &1);
+    assert!(
+        result.is_err(),
+        "Resolved market must reject re-resolution (Resolved → Active is forbidden)"
+    );
+    assert_eq!(
+        client.get_market(&market_id).unwrap().status,
+        MarketStatus::Resolved,
+        "market must remain Resolved"
+    );
 }

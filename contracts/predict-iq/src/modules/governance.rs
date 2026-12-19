@@ -654,3 +654,159 @@ pub fn emergency_pause(e: &Env, voter: Address) -> Result<(), ErrorCode> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::admin::set_admin;
+    use crate::modules::circuit_breaker;
+    use crate::types::CircuitBreakerState;
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::BytesN;
+
+    fn setup() -> (Env, Address) {
+        let e = Env::default();
+        e.mock_all_auths();
+        let contract_id = e.register_contract(None, crate::PredictIQ);
+        (e, contract_id)
+    }
+
+    fn guardian(e: &Env, power: u32) -> Guardian {
+        Guardian {
+            address: Address::generate(e),
+            voting_power: power,
+        }
+    }
+
+    fn wasm_hash(e: &Env, seed: u8) -> BytesN<32> {
+        BytesN::from_array(e, &[seed; 32])
+    }
+
+    #[test]
+    fn test_quorum_met_and_not_met() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let g1 = guardian(&e, 60);
+            let g2 = guardian(&e, 40);
+            let eligible = Vec::from_array(&e, [g1.clone(), g2.clone()]);
+
+            // 60 / 100 = 60% >= 51% -> met
+            let votes_for = Vec::from_array(&e, [g1.address.clone()]);
+            assert!(is_power_majority_met(&e, &eligible, &votes_for));
+
+            // 40 / 100 = 40% < 51% -> not met
+            let votes_against = Vec::from_array(&e, [g2.address.clone()]);
+            assert!(!is_power_majority_met(&e, &eligible, &votes_against));
+
+            // No votes -> not met
+            let empty: Vec<Address> = Vec::new(&e);
+            assert!(!is_power_majority_met(&e, &eligible, &empty));
+        });
+    }
+
+    #[test]
+    fn test_voting_power_accumulates_across_voters() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let g1 = guardian(&e, 30);
+            let g2 = guardian(&e, 30);
+            let g3 = guardian(&e, 40);
+            let eligible = Vec::from_array(&e, [g1.clone(), g2.clone(), g3.clone()]);
+
+            // Single voter below threshold
+            let one = Vec::from_array(&e, [g1.address.clone()]);
+            assert!(!is_power_majority_met(&e, &eligible, &one));
+
+            // Two voters accumulate to 60 / 100 -> met
+            let two = Vec::from_array(&e, [g1.address.clone(), g2.address.clone()]);
+            assert!(is_power_majority_met(&e, &eligible, &two));
+        });
+    }
+
+    #[test]
+    fn test_proposal_state_after_voting_window_closes() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let admin = Address::generate(&e);
+            set_admin(&e, admin.clone());
+
+            let g1 = guardian(&e, 60);
+            let g2 = guardian(&e, 40);
+            let guardians = Vec::from_array(&e, [g1.clone(), g2.clone()]);
+            initialize_guardians(&e, guardians).unwrap();
+
+            // Initiate removal of g2 and approve with g1 (60% of eligible power).
+            initiate_guardian_removal(&e, g2.address.clone()).unwrap();
+            vote_on_guardian_removal(&e, g1.address.clone(), true).unwrap();
+            assert!(get_guardian_removal_passed_at(&e).is_some());
+
+            // Advance ledger time past the voting window.
+            e.ledger()
+                .set_timestamp(e.ledger().timestamp() + GUARDIAN_REMOVAL_VOTE_WINDOW + 1);
+
+            // A late vote is rejected and the stale proposal is cleared.
+            let late = vote_on_guardian_removal(&e, g1.address.clone(), true);
+            assert_eq!(late, Err(ErrorCode::RemovalExpired));
+            assert!(e
+                .storage()
+                .persistent()
+                .get::<_, crate::types::PendingGuardianRemoval>(
+                    &ConfigKey::PendingGuardianRemoval
+                )
+                .is_none());
+            assert!(get_guardian_removal_passed_at(&e).is_none());
+        });
+    }
+
+    #[test]
+    fn test_upgrade_proposal_state_after_voting_closes() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let admin = Address::generate(&e);
+            set_admin(&e, admin.clone());
+
+            let g1 = guardian(&e, 60);
+            let g2 = guardian(&e, 40);
+            let guardians = Vec::from_array(&e, [g1.clone(), g2.clone()]);
+            initialize_guardians(&e, guardians).unwrap();
+
+            let hash = wasm_hash(&e, 7);
+            initiate_upgrade(&e, hash.clone()).unwrap();
+            vote_for_upgrade(&e, g1.address.clone(), true).unwrap();
+
+            // Majority reached: timelock starts at the vote timestamp.
+            assert!(get_upgrade_passed_at(&e).is_some());
+            assert!(!is_timelock_satisfied(&e).unwrap());
+
+            // Advance past the timelock; the proposal is now executable.
+            e.ledger()
+                .set_timestamp(e.ledger().timestamp() + get_timelock_duration(&e));
+            assert!(is_timelock_satisfied(&e).unwrap());
+
+            // Vote stats reflect the recorded votes.
+            let stats = get_upgrade_votes(&e).unwrap();
+            assert_eq!(stats.votes_for, 1);
+            assert_eq!(stats.votes_against, 0);
+        });
+    }
+
+    #[test]
+    fn test_emergency_pause_accumulates_guardian_power() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let g1 = guardian(&e, 40);
+            let g2 = guardian(&e, 30);
+            let g3 = guardian(&e, 30);
+            let guardians = Vec::from_array(&e, [g1.clone(), g2.clone(), g3.clone()]);
+            initialize_guardians(&e, guardians).unwrap();
+
+            // 40 / 100 < 2/3 -> not paused yet.
+            emergency_pause(&e, g1.address.clone()).unwrap();
+            assert_eq!(circuit_breaker::get_state(&e), CircuitBreakerState::Closed);
+
+            // 70 / 100 >= 2/3 -> paused.
+            emergency_pause(&e, g2.address.clone()).unwrap();
+            assert_eq!(circuit_breaker::get_state(&e), CircuitBreakerState::Paused);
+        });
+    }
+}

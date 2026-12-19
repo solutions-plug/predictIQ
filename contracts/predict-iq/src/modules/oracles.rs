@@ -367,6 +367,7 @@ pub fn resolve_via_oracle(e: &Env, market_id: u64) -> Result<u32, ErrorCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::testutils::Ledger as _;
     use soroban_sdk::{testutils::Address as _, Address, Env, String};
 
     fn valid_config(e: &Env) -> OracleConfig {
@@ -605,5 +606,167 @@ mod tests {
             assert_eq!(cast_external_timestamp(0), Ok(0));
             assert_eq!(cast_external_timestamp(1_700_000_000), Ok(1_700_000_000));
         }
+    }
+
+    // =========================================================================
+    // Issue #2094: multi-oracle staleness, Pyth exponent handling, rejections
+    // =========================================================================
+
+    /// Multi-oracle staleness: all reporters fresh -> Ok; any single stale
+    /// reporter -> StalePrice; missing reporter -> OracleFailure.
+    #[test]
+    fn multi_oracle_staleness_checks_every_reporter() {
+        let e = Env::default();
+        let id = e.register(crate::PredictIQ, ());
+        e.ledger().set_timestamp(1_700_000_000);
+        let mut config = valid_config(&e);
+        config.min_responses = Some(3);
+        let now = e.ledger().timestamp();
+        e.as_contract(&id, || {
+            for i in 0..3u64 {
+                e.storage()
+                    .persistent()
+                    .set(&OracleData::LastUpdate(7, i), &now);
+            }
+            assert_eq!(validate_oracle_staleness(&e, 7, &config), Ok(()));
+
+            // Oracle 2 reports one second past the staleness window.
+            e.storage().persistent().set(
+                &OracleData::LastUpdate(7, 2),
+                &(now - MAX_STALENESS_SECONDS - 1),
+            );
+            assert_eq!(
+                validate_oracle_staleness(&e, 7, &config),
+                Err(ErrorCode::StalePrice)
+            );
+
+            // Oracle 2 never reported at all.
+            e.storage()
+                .persistent()
+                .remove(&OracleData::LastUpdate(7, 2));
+            assert_eq!(
+                validate_oracle_staleness(&e, 7, &config),
+                Err(ErrorCode::OracleFailure)
+            );
+        });
+    }
+
+    /// Pyth exponent handling: the feed price is rescaled to STRIKE_EXPO (1e-8)
+    /// before being compared against the strike price.
+    #[test]
+    fn pyth_exponent_is_applied_when_comparing_to_strike() {
+        let e = Env::default();
+        let mut config = valid_config(&e);
+        let strike = 6_500_000_000_000i64; // 65,000.00000000 in 1e-8 units
+        config.strike_price = Some(strike);
+        let px = |price: i64, expo: i32| PythPrice {
+            price,
+            conf: 0,
+            expo,
+            publish_time: 0,
+        };
+
+        // Negative exponent (-8): already in strike scale.
+        assert_eq!(determine_outcome(&px(strike, -8), &config), Ok(0));
+        assert_eq!(determine_outcome(&px(strike - 1, -8), &config), Ok(1));
+        // Negative exponent (-2): 650_000_000 * 10^-2 = 65,000.
+        assert_eq!(determine_outcome(&px(650_000_000, -2), &config), Ok(0));
+        assert_eq!(determine_outcome(&px(649_999_999, -2), &config), Ok(1));
+        // Zero exponent: 65_000 * 10^0 = 65,000.
+        assert_eq!(determine_outcome(&px(65_000, 0), &config), Ok(0));
+        assert_eq!(determine_outcome(&px(64_999, 0), &config), Ok(1));
+        // Positive exponent: 650 * 10^2 = 65,000.
+        assert_eq!(determine_outcome(&px(650, 2), &config), Ok(0));
+        assert_eq!(determine_outcome(&px(649, 2), &config), Ok(1));
+    }
+
+    /// Rescaling overflow is reported as ArithmeticOverflow, not a panic.
+    #[test]
+    fn normalize_price_checked_rejects_overflow() {
+        assert_eq!(
+            normalize_price_checked(i64::MAX, 18),
+            Err(ErrorCode::ArithmeticOverflow)
+        );
+        assert_eq!(
+            normalize_price_checked(i64::MAX, i32::MAX),
+            Err(ErrorCode::ArithmeticOverflow)
+        );
+        // Huge negative exponent truncates to zero rather than failing.
+        assert_eq!(normalize_price_checked(1_000, -100), Ok(0));
+    }
+
+    /// Rejection paths for stale, low-confidence and negative-timestamp data.
+    #[test]
+    fn validate_price_rejects_stale_and_insufficient_data() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_700_000_000);
+        let config = valid_config(&e);
+        let now = e.ledger().timestamp() as i64;
+
+        let stale = PythPrice {
+            price: 100_000,
+            conf: 10,
+            expo: -2,
+            publish_time: now - MAX_STALENESS_SECONDS as i64 - 1,
+        };
+        assert_eq!(
+            validate_price(&e, &stale, &config),
+            Err(ErrorCode::StalePrice)
+        );
+
+        let low_conf = PythPrice {
+            price: 100_000,
+            conf: 2_000, // 2% > 1% (max_confidence_bps = 100)
+            expo: -2,
+            publish_time: now,
+        };
+        assert_eq!(
+            validate_price(&e, &low_conf, &config),
+            Err(ErrorCode::ConfidenceTooLow)
+        );
+
+        let negative_ts = PythPrice {
+            price: 100_000,
+            conf: 10,
+            expo: -2,
+            publish_time: -1,
+        };
+        assert_eq!(
+            validate_price(&e, &negative_ts, &config),
+            Err(ErrorCode::InvalidTimestamp)
+        );
+
+        let fresh = PythPrice {
+            price: 100_000,
+            conf: 10,
+            expo: -2,
+            publish_time: now,
+        };
+        assert_eq!(validate_price(&e, &fresh, &config), Ok(()));
+    }
+
+    /// Consensus rejection paths: missing responses and too few responses.
+    #[test]
+    fn validate_consensus_rejects_insufficient_responses() {
+        let e = Env::default();
+        let id = e.register(crate::PredictIQ, ());
+        let mut config = valid_config(&e);
+        config.min_responses = Some(2);
+        e.as_contract(&id, || {
+            // No responses recorded at all.
+            assert_eq!(
+                validate_consensus(&e, 9, &config),
+                Err(ErrorCode::OracleFailure)
+            );
+            // Only one of the two required oracles reported.
+            record_oracle_response(&e, 9, 0, 0).unwrap();
+            assert_eq!(
+                validate_consensus(&e, 9, &config),
+                Err(ErrorCode::OracleFailure)
+            );
+            // Second oracle reports -> consensus reached.
+            record_oracle_response(&e, 9, 1, 0).unwrap();
+            assert_eq!(validate_consensus(&e, 9, &config), Ok(0));
+        });
     }
 }

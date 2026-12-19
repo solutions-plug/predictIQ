@@ -251,6 +251,89 @@ mod api_key_auth_tests {
     }
 
     #[test]
+    fn test_rotate_api_key_rejects_revoked_key() {
+        let mut store = MockKeyStore::new();
+        let old_key = store.insert_active_key("old-key-material");
+        assert!(store.revoke(old_key), "revoking a live key should succeed");
+
+        let err = store
+            .rotate_api_key(old_key, 7, false)
+            .expect_err("rotating a revoked key must be rejected");
+        assert!(
+            err.to_string().contains("revoked"),
+            "error should mention the key is revoked, got: {err}"
+        );
+        assert!(
+            !store.is_active(old_key),
+            "a revoked key must stay revoked after a rejected rotation"
+        );
+        assert_eq!(
+            store.active_key_count(),
+            0,
+            "rejected rotation must not create a replacement key"
+        );
+    }
+
+    #[test]
+    fn test_rotate_api_key_rejects_expired_key() {
+        let mut store = MockKeyStore::new();
+        let old_key = store.insert_active_key("old-key-material");
+        store.expire(old_key);
+
+        let err = store
+            .rotate_api_key(old_key, 7, false)
+            .expect_err("rotating an expired key must be rejected");
+        assert!(
+            err.to_string().contains("expired"),
+            "error should mention the key is expired, got: {err}"
+        );
+        assert!(
+            !store.is_active(old_key),
+            "an expired key must not become active after a rejected rotation"
+        );
+        assert_eq!(
+            store.active_key_count(),
+            0,
+            "rejected rotation must not create a replacement key"
+        );
+    }
+
+    #[test]
+    fn test_revoke_api_key_twice_is_idempotent() {
+        let mut store = MockKeyStore::new();
+        let key = store.insert_active_key("old-key-material");
+
+        assert!(store.revoke(key), "first revocation should succeed");
+        assert!(!store.revoke(key), "second revocation should report no change");
+        assert!(!store.is_active(key), "key must remain revoked");
+        assert_eq!(
+            store.active_key_count(),
+            0,
+            "double revocation must not resurrect or duplicate keys"
+        );
+    }
+
+    #[test]
+    fn test_validate_overlap_days_boundaries() {
+        assert!(
+            validate_overlap_days(OVERLAP_DAYS_MIN - 1).is_err(),
+            "one below the minimum must be rejected"
+        );
+        assert!(
+            validate_overlap_days(OVERLAP_DAYS_MIN).is_ok(),
+            "the minimum must be accepted"
+        );
+        assert!(
+            validate_overlap_days(OVERLAP_DAYS_MAX).is_ok(),
+            "the maximum must be accepted"
+        );
+        assert!(
+            validate_overlap_days(OVERLAP_DAYS_MAX + 1).is_err(),
+            "one above the maximum must be rejected"
+        );
+    }
+
+    #[test]
     fn test_rotate_api_key_generates_distinct_secure_keys() {
         let mut store = MockKeyStore::new();
         let first = store.insert_active_key("first");

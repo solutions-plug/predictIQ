@@ -325,4 +325,193 @@ mod tests {
         let layer = build_cors_layer(&cfg).expect("dev mode should always build");
         drop(layer);
     }
+
+    // ---------------------------------------------------------------------
+    // Behavioural tests: drive the built layer with real requests so that
+    // origin matching, preflight responses and wildcard handling are
+    // asserted on the emitted headers rather than on construction alone.
+    // ---------------------------------------------------------------------
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::{Layer, Service, ServiceExt};
+
+    fn strict_cfg(origins: &[&str], credentials: bool) -> CorsConfig {
+        CorsConfig {
+            dev_mode: false,
+            allowed_origins: origins.iter().map(|o| o.to_string()).collect(),
+            allowed_methods: vec!["GET".to_string(), "POST".to_string()],
+            allowed_headers: vec!["content-type".to_string(), "authorization".to_string()],
+            allow_credentials: credentials,
+            max_age_secs: 3600,
+        }
+    }
+
+    /// Send a request through the CORS layer and return the response headers.
+    async fn send(
+        cfg: &CorsConfig,
+        method: &str,
+        origin: Option<&str>,
+        preflight: bool,
+    ) -> axum::http::HeaderMap {
+        let layer = build_cors_layer(cfg).expect("config should build");
+        let mut svc = layer.layer(axum::Router::new());
+        let mut builder = Request::builder()
+            .method(method)
+            .uri("https://api.example.com/markets");
+        if let Some(origin) = origin {
+            builder = builder.header("origin", origin);
+        }
+        if preflight {
+            builder = builder
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "content-type");
+        }
+        let req = builder.body(Body::empty()).expect("request should build");
+        let resp = svc
+            .ready()
+            .await
+            .expect("service ready")
+            .call(req)
+            .await
+            .expect("call should succeed");
+        resp.headers().clone()
+    }
+
+    #[tokio::test]
+    async fn allowed_origin_is_echoed_on_simple_request() {
+        let cfg = strict_cfg(&["https://app.example.com"], false);
+        let headers = send(&cfg, "GET", Some("https://app.example.com"), false).await;
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+    }
+
+    #[tokio::test]
+    async fn disallowed_origin_gets_no_allow_origin_header() {
+        let cfg = strict_cfg(&["https://app.example.com"], false);
+        let headers = send(&cfg, "GET", Some("https://evil.example.com"), false).await;
+        assert!(
+            headers.get("access-control-allow-origin").is_none(),
+            "disallowed origin must not be echoed: {headers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_allowlist_blocks_all_origins() {
+        let cfg = strict_cfg(&[], false);
+        let headers = send(&cfg, "GET", Some("https://app.example.com"), false).await;
+        assert!(headers.get("access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn wildcard_origin_matches_any_origin() {
+        let cfg = strict_cfg(&["*"], false);
+        let headers = send(&cfg, "GET", Some("https://anything.example.com"), false).await;
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_options_returns_allow_methods_and_headers() {
+        let cfg = strict_cfg(&["https://app.example.com"], false);
+        let headers = send(&cfg, "OPTIONS", Some("https://app.example.com"), true).await;
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example.com")
+        );
+        let methods = headers
+            .get("access-control-allow-methods")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(methods.contains("GET") && methods.contains("POST"), "{methods}");
+        let allowed_headers = headers
+            .get("access-control-allow-headers")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(allowed_headers.contains("content-type"), "{allowed_headers}");
+        assert_eq!(
+            headers
+                .get("access-control-max-age")
+                .and_then(|v| v.to_str().ok()),
+            Some("3600")
+        );
+    }
+
+    #[tokio::test]
+    async fn preflight_from_disallowed_origin_is_not_approved() {
+        let cfg = strict_cfg(&["https://app.example.com"], false);
+        let headers = send(&cfg, "OPTIONS", Some("https://evil.example.com"), true).await;
+        assert!(headers.get("access-control-allow-origin").is_none());
+        assert!(headers.get("access-control-allow-methods").is_none());
+    }
+
+    #[tokio::test]
+    async fn wildcard_with_credentials_does_not_emit_allow_credentials() {
+        let cfg = strict_cfg(&["*"], true);
+        let headers = send(&cfg, "GET", Some("https://anything.example.com"), false).await;
+        assert!(
+            headers.get("access-control-allow-credentials").is_none(),
+            "wildcard + credentials must not emit allow-credentials: {headers:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_origin_with_credentials_emits_allow_credentials() {
+        let cfg = strict_cfg(&["https://app.example.com"], true);
+        let headers = send(&cfg, "GET", Some("https://app.example.com"), false).await;
+        assert_eq!(
+            headers
+                .get("access-control-allow-credentials")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+    }
+
+    #[tokio::test]
+    async fn dev_mode_allows_any_origin() {
+        let cfg = CorsConfig {
+            dev_mode: true,
+            allowed_origins: vec![],
+            allowed_methods: vec![],
+            allowed_headers: vec![],
+            allow_credentials: false,
+            max_age_secs: 3600,
+        };
+        let headers = send(&cfg, "GET", Some("https://anything.example.com"), false).await;
+        assert_eq!(
+            headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+    }
+
+    #[test]
+    fn preflight_status_is_ok() {
+        // Sanity check that the layer does not reject preflight requests.
+        let cfg = strict_cfg(&["https://app.example.com"], false);
+        let layer = build_cors_layer(&cfg).expect("config should build");
+        let mut svc = layer.layer(axum::Router::new());
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("https://api.example.com/markets")
+            .header("origin", "https://app.example.com")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .expect("request should build");
+        let resp = futures::executor::block_on(async {
+            svc.ready().await.expect("ready").call(req).await.expect("call")
+        });
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
 }

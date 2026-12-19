@@ -32,6 +32,10 @@ limits here correspond to the definitions in `database/migrations/`.
 | `status` | `VARCHAR(50)` | 50 chars |
 | `source` | `VARCHAR(100)` | 100 chars |
 
+`waitlist_entries.converted_at` is guarded by `chk_waitlist_converted_at_after_joined`
+(migration `025_waitlist_converted_at_guard`): it must be `NULL` or
+`>= joined_at`, so a row can never record a conversion before the entry joined.
+
 ### `content_management`
 
 | Column | Type / Constraint | Limit |

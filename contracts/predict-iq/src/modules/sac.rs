@@ -136,6 +136,114 @@ mod tests {
         let result = e.as_contract(&contract_addr, || verify_contract_not_frozen(&e, &token_address));
         assert_eq!(result, Err(ErrorCode::TokenFrozen));
     }
+
+    #[test]
+    fn safe_transfer_success_updates_balances() {
+        let e = Env::default();
+        e.mock_all_auths();
+
+        let token_admin = Address::generate(&e);
+        let sac = e.register_stellar_asset_contract_v2(token_admin);
+        let token_address = sac.address();
+        let asset_client = token::StellarAssetClient::new(&e, &token_address);
+        let token_client = token::Client::new(&e, &token_address);
+
+        let from = Address::generate(&e);
+        let to = Address::generate(&e);
+        let amount: i128 = 1_000;
+
+        asset_client.mint(&from, &amount);
+
+        assert_eq!(token_client.balance(&from), amount);
+        assert_eq!(token_client.balance(&to), 0);
+
+        let result = safe_transfer(&e, &token_address, &from, &to, &amount);
+        assert_eq!(result, Ok(()));
+
+        assert_eq!(token_client.balance(&from), 0);
+        assert_eq!(token_client.balance(&to), amount);
+    }
+
+    #[test]
+    fn safe_transfer_insufficient_balance_returns_transfer_failed() {
+        let e = Env::default();
+        e.mock_all_auths();
+
+        let token_admin = Address::generate(&e);
+        let sac = e.register_stellar_asset_contract_v2(token_admin);
+        let token_address = sac.address();
+        let asset_client = token::StellarAssetClient::new(&e, &token_address);
+        let token_client = token::Client::new(&e, &token_address);
+
+        let from = Address::generate(&e);
+        let to = Address::generate(&e);
+        let balance: i128 = 500;
+        let amount: i128 = 1_000;
+
+        asset_client.mint(&from, &balance);
+
+        assert_eq!(token_client.balance(&from), balance);
+        assert_eq!(token_client.balance(&to), 0);
+
+        let result = safe_transfer(&e, &token_address, &from, &to, &amount);
+        assert_eq!(result, Err(ErrorCode::TransferFailed));
+
+        // Balances must be unchanged after a failed transfer.
+        assert_eq!(token_client.balance(&from), balance);
+        assert_eq!(token_client.balance(&to), 0);
+    }
+
+    #[test]
+    fn safe_transfer_zero_amount_leaves_balances_unchanged() {
+        let e = Env::default();
+        e.mock_all_auths();
+
+        let token_admin = Address::generate(&e);
+        let sac = e.register_stellar_asset_contract_v2(token_admin);
+        let token_address = sac.address();
+        let asset_client = token::StellarAssetClient::new(&e, &token_address);
+        let token_client = token::Client::new(&e, &token_address);
+
+        let from = Address::generate(&e);
+        let to = Address::generate(&e);
+        let balance: i128 = 250;
+
+        asset_client.mint(&from, &balance);
+
+        assert_eq!(token_client.balance(&from), balance);
+        assert_eq!(token_client.balance(&to), 0);
+
+        let result = safe_transfer(&e, &token_address, &from, &to, &0);
+        assert_eq!(result, Ok(()));
+
+        assert_eq!(token_client.balance(&from), balance);
+        assert_eq!(token_client.balance(&to), 0);
+    }
+
+    #[test]
+    fn safe_transfer_from_unfunded_account_propagates_error() {
+        let e = Env::default();
+        e.mock_all_auths();
+
+        let token_admin = Address::generate(&e);
+        let sac = e.register_stellar_asset_contract_v2(token_admin);
+        let token_address = sac.address();
+        let token_client = token::Client::new(&e, &token_address);
+
+        // `from` has no balance and no trustline for this asset.
+        let from = Address::generate(&e);
+        let to = Address::generate(&e);
+        let amount: i128 = 100;
+
+        assert_eq!(token_client.balance(&from), 0);
+        assert_eq!(token_client.balance(&to), 0);
+
+        let result = safe_transfer(&e, &token_address, &from, &to, &amount);
+        assert_eq!(result, Err(ErrorCode::TransferFailed));
+
+        assert_eq!(token_client.balance(&from), 0);
+        assert_eq!(token_client.balance(&to), 0);
+    }
 }
 
 /// Issue #27: ErrorCode::AssetClawedBack now exists in errors.rs.

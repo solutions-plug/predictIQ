@@ -152,6 +152,138 @@ fn make_stored_market(e: &Env, id: u64) -> types::Market {
 }
 
 #[test]
+fn test_create_market_with_past_deadline_is_rejected() {
+    let (e, _admin, _contract_id, client) = setup_test_env();
+    client.set_creation_deposit(&0);
+
+    let creator = Address::generate(&e);
+    let native_token = Address::generate(&e);
+
+    // Move ledger time past the deadline we are about to submit.
+    e.ledger().set_timestamp(5_000);
+
+    let mut options = Vec::new(&e);
+    options.push_back(String::from_str(&e, "Yes"));
+    options.push_back(String::from_str(&e, "No"));
+
+    let oracle_config = types::OracleConfig {
+        oracle_address: Address::generate(&e),
+        feed_id: String::from_str(
+            &e,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        min_responses: Some(1),
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+
+    let result = client.try_create_market(
+        &creator,
+        &String::from_str(&e, "Past Deadline Market"),
+        &options,
+        &1_000, // deadline in the past
+        &200_000,
+        &oracle_config,
+        &types::MarketTier::Basic,
+        &native_token,
+        &0,
+        &0,
+    );
+
+    assert_eq!(result, Err(Ok(ErrorCode::InvalidTimeRange)));
+}
+
+#[test]
+fn test_bet_at_deadline_is_rejected() {
+    let (e, _admin, _contract_id, client) = setup_test_env();
+    client.set_creation_deposit(&0);
+
+    let creator = Address::generate(&e);
+    let native_token = Address::generate(&e);
+    let market_id = create_test_market(
+        &client,
+        &e,
+        &creator,
+        types::MarketTier::Basic,
+        &native_token,
+    );
+
+    let market = client.get_market(&market_id).unwrap();
+    let bettor = Address::generate(&e);
+
+    // Exactly at the deadline: betting must be closed.
+    e.ledger().set_timestamp(market.deadline);
+
+    let result = client.try_place_bet(
+        &bettor,
+        &market_id,
+        &0u32,
+        &1_000i128,
+        &native_token,
+        &None,
+    );
+
+    assert_eq!(result, Err(Ok(ErrorCode::MarketClosed)));
+}
+
+#[test]
+fn test_bet_one_second_after_deadline_is_rejected() {
+    let (e, _admin, _contract_id, client) = setup_test_env();
+    client.set_creation_deposit(&0);
+
+    let creator = Address::generate(&e);
+    let native_token = Address::generate(&e);
+    let market_id = create_test_market(
+        &client,
+        &e,
+        &creator,
+        types::MarketTier::Basic,
+        &native_token,
+    );
+
+    let market = client.get_market(&market_id).unwrap();
+    let bettor = Address::generate(&e);
+
+    // One second after the deadline: betting must still be closed.
+    e.ledger().set_timestamp(market.deadline + 1);
+
+    let result = client.try_place_bet(
+        &bettor,
+        &market_id,
+        &0u32,
+        &1_000i128,
+        &native_token,
+        &None,
+    );
+
+    assert_eq!(result, Err(Ok(ErrorCode::MarketClosed)));
+}
+
+#[test]
+fn test_claim_before_resolution_fails() {
+    let (e, _admin, _contract_id, client) = setup_test_env();
+    client.set_creation_deposit(&0);
+
+    let creator = Address::generate(&e);
+    let native_token = Address::generate(&e);
+    let market_id = create_test_market(
+        &client,
+        &e,
+        &creator,
+        types::MarketTier::Basic,
+        &native_token,
+    );
+
+    let bettor = Address::generate(&e);
+
+    // Market is still Active (unresolved): claiming must fail.
+    let result = client.try_claim_winnings(&bettor, &market_id);
+
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotResolved)));
+}
+
+#[test]
 fn test_market_creation_fails_without_deposit() {
     let (e, _admin, _contract_id, client) = setup_test_env();
 

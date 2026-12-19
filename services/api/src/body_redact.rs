@@ -278,6 +278,103 @@ mod tests {
         assert_eq!(v["token"], "[REDACTED]");
     }
 
+    /// Issue #2017: Flat bodies — every sensitive key in the single source of truth
+    /// list must be redacted, and non-sensitive keys must be preserved.
+    #[test]
+    fn flat_body_redacts_all_sensitive_keys() {
+        for key in SENSITIVE_FIELDS {
+            let body = format!(r#"{{"{}":"secret-value","market_id":7}}"#, key);
+            let redacted = redact_sensitive(&body);
+            let v: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+            assert_eq!(
+                v[*key], "[REDACTED]",
+                "flat field '{}' must be redacted (is it still in SENSITIVE_FIELDS?)",
+                key
+            );
+            assert_eq!(v["market_id"], 7);
+            assert!(!redacted.contains("secret-value"));
+        }
+    }
+
+    /// Issue #2017: Nested bodies — sensitive keys at any depth (objects and arrays)
+    /// must be redacted while sibling non-sensitive values survive.
+    #[test]
+    fn nested_body_redacts_all_sensitive_keys() {
+        for key in SENSITIVE_FIELDS {
+            let body = format!(
+                r#"{{"outer":{{"inner":{{"{}":"secret-value","keep":"ok"}}}},"list":[{{"{}":"secret-value"}}]}}"#,
+                key, key
+            );
+            let redacted = redact_sensitive(&body);
+            let v: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+            assert_eq!(
+                v["outer"]["inner"][*key], "[REDACTED]",
+                "nested field '{}' must be redacted",
+                key
+            );
+            assert_eq!(v["outer"]["inner"]["keep"], "ok");
+            assert_eq!(v["list"][0][*key], "[REDACTED]");
+            assert!(!redacted.contains("secret-value"));
+        }
+    }
+
+    /// Issue #2017: Malformed bodies must never panic and are returned unchanged.
+    #[test]
+    fn malformed_bodies_do_not_panic() {
+        let malformed = [
+            "",
+            "{",
+            "{\"password\":",
+            "{\"password\":\"unterminated}",
+            "not json at all",
+            "{\"a\": [1, 2,}",
+            "{\"password\":\"x\"} trailing",
+            "\u{0}\u{1}\u{2}",
+            "{\"nested\": {\"deep\": {\"password\": }}",
+        ];
+        for body in malformed {
+            let out = redact_sensitive(body);
+            assert_eq!(out, body, "malformed body should be returned as-is");
+        }
+    }
+
+    /// Issue #2017: Clean bodies pass through with no redaction and no data loss.
+    #[test]
+    fn clean_body_is_unchanged() {
+        let body = r#"{"market_id":7,"outcome":"yes","amount":100,"tags":["a","b"],"meta":{"source":"api"}}"#;
+        let redacted = redact_sensitive(body);
+        let original: serde_json::Value = serde_json::from_str(body).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(original, after);
+        assert!(!redacted.contains("[REDACTED]"));
+    }
+
+    /// Issue #2017: Guard against silent removal from the redaction list.
+    /// If a key is dropped from SENSITIVE_FIELDS, this test fails.
+    #[test]
+    fn sensitive_key_list_contains_required_keys() {
+        let required = [
+            "password",
+            "token",
+            "api_key",
+            "secret",
+            "authorization",
+            "credit_card",
+            "ssn",
+            "email",
+            "phone",
+            "jwt",
+            "webhook_secret",
+        ];
+        for key in required {
+            assert!(
+                SENSITIVE_FIELDS.contains(&key),
+                "required sensitive key '{}' was removed from SENSITIVE_FIELDS",
+                key
+            );
+        }
+    }
+
     /// Issue #1524: Test emerging sensitive field patterns not in original list.
     #[test]
     fn new_patterns_covered() {

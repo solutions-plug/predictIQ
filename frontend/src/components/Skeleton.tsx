@@ -18,8 +18,6 @@ export const Skeleton: React.FC<SkeletonProps> = ({
       role="status"
       aria-live="polite"
       aria-label={ariaLabel}
-    >
-      <span className="visually-hidden">{ariaLabel}</span>
-    </div>
+    />
   );
 };

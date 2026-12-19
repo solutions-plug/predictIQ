@@ -11,9 +11,13 @@
  * Both JSON files must be the flat map produced by parse-bench-output.js:
  *   { "bench_name": <median_ns>, ... }
  *
+ * A benchmark present in the baseline but missing from the current run is
+ * treated as a failure (exit 1), so renamed or deleted benchmarks cannot
+ * silently pass the comparison.
+ *
  * Exit codes:
  *   0 – no regression above threshold
- *   1 – one or more regressions detected
+ *   1 – one or more regressions detected (including missing benchmarks)
  */
 
 'use strict';
@@ -28,11 +32,11 @@ const baselineFile = args[1];
 let threshold = 10; // default 10 %
 
 const tIdx = args.indexOf('--threshold');
-if (tIdx !== -1 && args[tIdx + 1]) {
+if (tIdx !== -1) {
   threshold = parseFloat(args[tIdx + 1]);
 }
 
-if (!currentFile || !baselineFile) {
+if (!currentFile || !baselineFile || !Number.isFinite(threshold) || threshold <= 0) {
   console.error('Usage: node compare-api-benchmarks.js <current.json> <baseline.json> [--threshold N]');
   process.exit(1);
 }
@@ -53,7 +57,8 @@ const rows = [];
 
 for (const [name, baselineNs] of Object.entries(baseline)) {
   if (!(name in current)) {
-    rows.push({ status: '⚠️ ', name, note: 'missing from current run' });
+    hasRegression = true;
+    rows.push({ status: '❌', name, note: 'missing from current run' });
     continue;
   }
 
