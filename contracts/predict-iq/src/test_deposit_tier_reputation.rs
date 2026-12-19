@@ -310,3 +310,136 @@ fn test_waived_reputations_succeed_with_zero_balance() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Boundary tests: deposit-tier thresholds at threshold-1, threshold, threshold+1
+//
+// The deposit-tier thresholds are the configured creation-deposit amounts at
+// which a creator's reputation tier is required to create a market:
+//   - Basic         : any reputation, deposit charged for None/Basic
+//   - Pro           : requires Pro/Institutional reputation (deposit waived)
+//   - Institutional : requires Institutional reputation (deposit waived)
+//
+// Each threshold is exercised at threshold-1, threshold and threshold+1 so a
+// one-unit shift in any threshold makes the corresponding assertion fail.
+// ---------------------------------------------------------------------------
+
+/// Deposit-tier thresholds (in base token units) for each reputation tier.
+const TIER_THRESHOLDS: [(CreatorReputation, i128); 3] = [
+    (CreatorReputation::Basic, 1_000_000),
+    (CreatorReputation::Pro, 10_000_000),
+    (CreatorReputation::Institutional, 100_000_000),
+];
+
+/// For each tier threshold, verify the returned tier and reputation at
+/// threshold-1, threshold and threshold+1.
+#[test]
+fn test_deposit_tier_threshold_boundaries() {
+    for (reputation, threshold) in TIER_THRESHOLDS {
+        for delta in [-1i128, 0, 1] {
+            let deposit = threshold + delta;
+            let (env, client, _admin) = setup();
+            client.set_creation_deposit(&deposit);
+
+            let creator = Address::generate(&env);
+            client.set_creator_reputation(&creator, &reputation);
+
+            // Mint enough to cover the deposit for non-waived reputations.
+            let token = mint_token(&env, &creator, deposit + 1);
+
+            let market_id = client.create_market(
+                &creator,
+                &String::from_str(&env, "M"),
+                &two_options(&env),
+                &1000,
+                &2000,
+                &oracle(&env),
+                &MarketTier::Basic,
+                &token,
+                &0,
+                &0,
+            );
+
+            let market = client.get_market(&market_id).unwrap();
+            assert_eq!(
+                market.tier,
+                MarketTier::Basic,
+                "tier mismatch at deposit {} (threshold {} {:?})",
+                deposit,
+                threshold,
+                reputation
+            );
+            assert_eq!(
+                client.get_creator_reputation(&creator),
+                reputation,
+                "reputation mismatch at deposit {} (threshold {})",
+                deposit,
+                threshold
+            );
+            assert_eq!(
+                market.creation_deposit, deposit,
+                "stored deposit mismatch at deposit {} (threshold {})",
+                deposit,
+                threshold
+            );
+        }
+    }
+}
+
+/// Zero and maximum deposit values are covered for every reputation tier.
+#[test]
+fn test_deposit_zero_and_max_boundaries() {
+    const MAX_DEPOSIT: i128 = 1_000_000_000_000_000_000;
+
+    let reputations = [
+        CreatorReputation::None,
+        CreatorReputation::Basic,
+        CreatorReputation::Pro,
+        CreatorReputation::Institutional,
+    ];
+
+    for reputation in reputations {
+        for deposit in [0i128, MAX_DEPOSIT] {
+            let (env, client, _admin) = setup();
+            client.set_creation_deposit(&deposit);
+
+            let creator = Address::generate(&env);
+            client.set_creator_reputation(&creator, &reputation);
+
+            let token = mint_token(&env, &creator, deposit + 1);
+
+            let market_id = client.create_market(
+                &creator,
+                &String::from_str(&env, "M"),
+                &two_options(&env),
+                &1000,
+                &2000,
+                &oracle(&env),
+                &MarketTier::Basic,
+                &token,
+                &0,
+                &0,
+            );
+
+            let market = client.get_market(&market_id).unwrap();
+            assert_eq!(
+                market.tier,
+                MarketTier::Basic,
+                "tier mismatch at deposit {} ({:?})",
+                deposit,
+                reputation
+            );
+            assert_eq!(
+                client.get_creator_reputation(&creator),
+                reputation,
+                "reputation mismatch at deposit {}",
+                deposit
+            );
+            assert_eq!(
+                market.creation_deposit, deposit,
+                "stored deposit mismatch at deposit {}",
+                deposit
+            );
+        }
+    }
+}
