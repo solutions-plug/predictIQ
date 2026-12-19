@@ -1,6 +1,49 @@
+# Email Module
+
+## Module Layout
+
+`src/email/mod.rs` exposes the following submodules:
+
+| Submodule       | Responsibility                                                                 |
+|-----------------|--------------------------------------------------------------------------------|
+| `queue.rs`      | Redis sorted-set based queue, retry handling and dead-letter set               |
+| `service.rs`    | SendGrid integration, idempotency layer and rate limiting                      |
+| `templates.rs`  | Handlebars template engine for rendering email bodies                          |
+| `types.rs`      | Shared job, event and suppression types                                        |
+| `webhook.rs`    | SendGrid webhook handler and event processing                                  |
+
+## Webhook Signature Verification Status
+
+**Not implemented.** The webhook endpoint currently performs **no ECDSA signature
+verification** of SendGrid webhook payloads. The only protections in place are the
+replay-protection layers described below (Redis nonce + database dedup), which do not
+authenticate the origin of a request.
+
+Signature verification is tracked in the open SendGrid webhook signature issue; see
+that issue for the planned ECDSA implementation and its acceptance criteria.
+
+## Worker Restart & Dead-Letter Behaviour
+
+- **Dead-letter set**: configured in `src/email/queue.rs` via `EMAIL_DEAD_LETTER_KEY`.
+  Jobs that fail 3 consecutive attempts are moved to this set for manual inspection.
+- **Requeue delay**: `DEAD_LETTER_REQUEUE_DELAY_SECS` in `src/email/queue.rs` controls
+  how long dead-lettered jobs wait before being eligible for requeue.
+- **Worker tuning**: see the *Worker Tuning* section below for pool size and
+  idempotency TTL guidance.
+
+## Exercising the Flow
+
+The end-to-end email flow (enqueue → dequeue → send → webhook processing) is exercised
+by `tests/email_integration_test.sh`. Run it from the `services/api/` directory:
+
+```bash
+./tests/email_integration_test.sh
+```
+
 # Email Replay Protection Strategy
 
 ## Overview
+=======
 
 Webhook events from SendGrid are protected against replay attacks using a two-layer defence.
 
@@ -91,6 +134,11 @@ The CI pipeline will fail if throughput drops below 80 % of the baseline.
 
 ## Related Files
 
+- `src/email/mod.rs` — Module root exposing the email submodules
 - `src/email/queue.rs` — Sorted-set based queue on Redis
 - `src/email/service.rs` — SendGrid integration and idempotency layer
+- `src/email/templates.rs` — Handlebars template engine
+- `src/email/types.rs` — Job, event and suppression types
+- `src/email/webhook.rs` — SendGrid webhook handler and event processing
 - `benches/email_queue.rs` — Criterion benchmarks
+- `tests/email_integration_test.sh` — End-to-end email flow integration test

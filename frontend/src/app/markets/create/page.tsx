@@ -10,7 +10,6 @@ import { getSupportedAsset } from '@/lib/assets';
 import { TokenSelector } from '@/components/markets/TokenSelector';
 import {
   marketFormSchema,
-  validateMarketForm,
   type MarketFormErrors,
   type MarketFormValues,
 } from '@/lib/validation/marketForm';
@@ -36,6 +35,40 @@ interface CreateMarketResponse {
   market_id: number;
   tx_hash: string;
   status: string;
+}
+
+const FORM_ERROR_KEYS: ReadonlyArray<keyof MarketFormErrors> = [
+  'title',
+  'description',
+  'outcomes',
+  'closeTime',
+  'asset',
+  'resolutionDeadline',
+  'oracleAddress',
+  'feedId',
+  'maxStalenessSeconds',
+  'maxConfidenceBps',
+  'tier',
+  'parentId',
+  'parentOutcomeIdx',
+  'form',
+];
+
+function mapZodIssuesToFormErrors(
+  issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }>
+): MarketFormErrors {
+  const fieldErrors: MarketFormErrors = {};
+  for (const issue of issues) {
+    const key = issue.path[0];
+    const field =
+      typeof key === 'string' && (FORM_ERROR_KEYS as ReadonlyArray<string>).includes(key)
+        ? (key as keyof MarketFormErrors)
+        : 'form';
+    if (!fieldErrors[field]) {
+      fieldErrors[field] = issue.message;
+    }
+  }
+  return fieldErrors;
 }
 
 export default function CreateMarketPage() {
@@ -72,9 +105,9 @@ export default function CreateMarketPage() {
     event.preventDefault();
     setSuccess(false);
 
-    const fieldErrors = validateMarketForm(values);
-    if (Object.keys(fieldErrors).length > 0) {
-      setErrors(fieldErrors);
+    const result = marketFormSchema.safeParse(values);
+    if (!result.success) {
+      setErrors(mapZodIssuesToFormErrors(result.error.issues));
       return;
     }
 
@@ -87,7 +120,7 @@ export default function CreateMarketPage() {
     setErrors({});
     setSubmitting(true);
     try {
-      const parsed = marketFormSchema.parse(values);
+      const parsed = result.data;
       const config = getEnvConfig();
       // NOTE: Wallet signing for the on-chain transaction is tracked under #77.
       const res = await fetch(

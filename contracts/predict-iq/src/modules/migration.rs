@@ -354,6 +354,132 @@ mod tests {
         assert_eq!(result, Err(ErrorCode::NotAuthorized));
     }
 
+    /// Seed the storage keys that `verify_migration_integrity` requires so a
+    /// migration can complete successfully.
+    fn seed_required_state(e: &Env) -> Address {
+        let admin = Address::generate(e);
+        e.storage().persistent().set(&ConfigKey::Admin, &admin);
+        e.storage()
+            .persistent()
+            .set(&ConfigKey::GuardianSet, &Vec::<Guardian>::new(e));
+        admin
+    }
+
+    #[test]
+    fn test_execute_migration_records_version_and_log() {
+        let e = Env::default();
+        e.mock_all_auths();
+        seed_required_state(&e);
+        e.ledger().set_timestamp(1_000);
+
+        let result = execute_migration(&e, 1, 2, |_| Ok(()));
+        assert_eq!(result, Ok(()));
+
+        // Stored migration log entry reflects the completed transition.
+        let entry = get_migration_log(&e, 2).expect("migration log entry must exist");
+        assert_eq!(entry.from_version, 1);
+        assert_eq!(entry.to_version, 2);
+        assert_eq!(entry.timestamp, 1_000);
+
+        // No log entry exists for the source version.
+        assert!(get_migration_log(&e, 1).is_none());
+
+        // Backup snapshot is cleaned up after a successful migration.
+        let backup_key = format!("migration:backup:v{}", 1);
+        assert!(!e.storage().persistent().has(&backup_key));
+    }
+
+    #[test]
+    fn test_rerun_completed_migration_is_noop() {
+        let e = Env::default();
+        e.mock_all_auths();
+        seed_required_state(&e);
+        e.ledger().set_timestamp(1_000);
+
+        execute_migration(&e, 1, 2, |_| Ok(())).unwrap();
+        let first = get_migration_log(&e, 2).expect("first run must record a log entry");
+        assert_eq!(first.from_version, 1);
+        assert_eq!(first.to_version, 2);
+        assert_eq!(first.timestamp, 1_000);
+
+        // Re-running the same completed migration at a later timestamp must not
+        // alter the recorded version or log entry.
+        e.ledger().set_timestamp(2_000);
+        let mut invoked = false;
+        let result = execute_migration(&e, 1, 2, |_| {
+            invoked = true;
+            Ok(())
+        });
+        assert_eq!(result, Ok(()));
+        assert!(invoked);
+
+        let second = get_migration_log(&e, 2).expect("log entry must still exist");
+        assert_eq!(second.from_version, 1);
+        assert_eq!(second.to_version, 2);
+        assert_eq!(second.timestamp, 1_000);
+        assert_eq!(second.timestamp, first.timestamp);
+    }
+
+    #[test]
+    fn test_out_of_order_and_unknown_versions_rejected() {
+        let e = Env::default();
+        e.mock_all_auths();
+        seed_required_state(&e);
+
+        // Backwards transition (2 -> 1) is rejected.
+        assert_eq!(
+            execute_migration(&e, 2, 1, |_| Ok(())),
+            Err(ErrorCode::NotAuthorized)
+        );
+        // No-op transition (1 -> 1) is rejected.
+        assert_eq!(
+            execute_migration(&e, 1, 1, |_| Ok(())),
+            Err(ErrorCode::NotAuthorized)
+        );
+        // Zero-to-zero transition is rejected.
+        assert_eq!(
+            execute_migration(&e, 0, 0, |_| Ok(())),
+            Err(ErrorCode::NotAuthorized)
+        );
+
+        // None of the rejected transitions recorded a log entry.
+        assert!(get_migration_log(&e, 1).is_none());
+        assert!(get_migration_log(&e, 0).is_none());
+
+        // A future/unknown version transition is accepted only when strictly
+        // increasing, and the stored version reflects the destination.
+        assert_eq!(execute_migration(&e, 1, 99, |_| Ok(())), Ok(()));
+        let entry = get_migration_log(&e, 99).expect("future version log must exist");
+        assert_eq!(entry.from_version, 1);
+        assert_eq!(entry.to_version, 99);
+
+        // Reversing with an invalid ordering is rejected.
+        assert_eq!(
+            reverse_migration(&e, 99, 1),
+            Err(ErrorCode::NotAuthorized)
+        );
+        assert_eq!(
+            reverse_migration(&e, 5, 5),
+            Err(ErrorCode::NotAuthorized)
+        );
+    }
+
+    #[test]
+    fn test_migration_failure_does_not_record_version() {
+        let e = Env::default();
+        e.mock_all_auths();
+        seed_required_state(&e);
+
+        let result = execute_migration(&e, 1, 2, |_| Err(ErrorCode::NotAuthorized));
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+
+        // Failed migration must not leave a log entry behind.
+        assert!(get_migration_log(&e, 2).is_none());
+        // Backup snapshot is cleaned up on rollback.
+        let backup_key = format!("migration:backup:v{}", 1);
+        assert!(!e.storage().persistent().has(&backup_key));
+    }
+
     #[test]
     fn test_cancel_pending_upgrade() {
         let e = Env::default();
