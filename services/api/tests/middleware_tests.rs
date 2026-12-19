@@ -463,3 +463,121 @@ mod body_size_tests {
         std::env::set_var("REQUEST_BODY_MAX_BYTES", LIMIT.to_string());
     }
 }
+
+/// End-to-end HTTP tests for the Content-Type validation middleware
+/// (`services/api/src/content_type.rs`, issue #2019).
+///
+/// Covers:
+/// - Missing `Content-Type` on a write route is rejected with 415
+/// - Unsupported media types are rejected with 415
+/// - Parameterised `application/json` (e.g. `charset=utf-8`) is accepted
+/// - Read routes (GET/DELETE) are never required to send a Content-Type
+#[cfg(test)]
+mod content_type_tests {
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode},
+        middleware,
+        routing::any,
+        Router,
+    };
+    use predictiq_api::content_type::require_json_content_type;
+    use tower::ServiceExt;
+
+    fn app() -> Router {
+        Router::new()
+            .route("/", any(|| async { "inner-ok" }))
+            .layer(middleware::from_fn(require_json_content_type))
+    }
+
+    async fn send(method: Method, content_type: Option<&str>) -> (StatusCode, String) {
+        let mut builder = Request::builder().method(method).uri("/");
+        if let Some(ct) = content_type {
+            builder = builder.header("content-type", ct);
+        }
+        let response = app()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    // ── Missing header ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn missing_content_type_is_rejected_on_write_routes() {
+        for method in [Method::POST, Method::PUT, Method::PATCH] {
+            let (status, body) = send(method.clone(), None).await;
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{method} without Content-Type must be rejected"
+            );
+            assert!(
+                body.contains("unsupported_media_type"),
+                "{method} rejection body should describe the error, got {body}"
+            );
+            assert!(
+                body.contains("not set"),
+                "{method} rejection body should report the header as not set, got {body}"
+            );
+        }
+    }
+
+    // ── Unsupported media types ──────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn unsupported_content_type_is_rejected() {
+        for ct in ["text/plain", "application/xml", "application/json-patch+json"] {
+            let (status, body) = send(Method::POST, Some(ct)).await;
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Type {ct:?} must be rejected"
+            );
+            assert!(
+                body.contains("unsupported_media_type"),
+                "rejection body for {ct:?} should describe the error, got {body}"
+            );
+        }
+    }
+
+    // ── Parameterised application/json ───────────────────────────────────────
+
+    #[tokio::test]
+    async fn parameterised_json_content_type_is_accepted() {
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/json;charset=UTF-8",
+            "Application/JSON; charset=utf-8",
+        ] {
+            let (status, body) = send(Method::POST, Some(ct)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "Content-Type {ct:?} must be accepted"
+            );
+            assert_eq!(body, "inner-ok");
+        }
+    }
+
+    // ── Read routes ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn read_routes_do_not_require_content_type() {
+        for method in [Method::GET, Method::DELETE] {
+            let (status, body) = send(method.clone(), None).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{method} without Content-Type must reach the handler"
+            );
+            assert_eq!(body, "inner-ok");
+        }
+    }
+}
