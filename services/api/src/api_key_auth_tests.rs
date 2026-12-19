@@ -35,6 +35,61 @@ mod api_key_auth_tests {
     }
 
     #[test]
+    fn test_api_key_auth_rejects_differing_length_keys() {
+        let auth = ApiKeyAuth::new(vec!["test-key-123".to_string()]);
+        // Shorter and longer candidates must never match a configured key.
+        assert!(!auth.verify("test-key-12"));
+        assert!(!auth.verify("test-key-1234"));
+        assert!(!auth.verify("t"));
+        assert!(!auth.verify("test-key-123-extra-suffix"));
+    }
+
+    #[test]
+    fn test_api_key_auth_empty_key_never_matches_non_empty_keys() {
+        let auth = ApiKeyAuth::new(vec!["test-key-123".to_string()]);
+        assert!(!auth.verify(""));
+    }
+
+    #[test]
+    fn test_api_key_auth_single_char_key_edge_cases() {
+        let auth = ApiKeyAuth::new(vec!["a".to_string()]);
+        assert!(auth.verify("a"));
+        assert!(!auth.verify("b"));
+        assert!(!auth.verify("aa"));
+        assert!(!auth.verify(""));
+    }
+
+    #[test]
+    fn test_api_key_auth_revoke_isolation_between_keys() {
+        let mut auth = ApiKeyAuth::new(vec![
+            "key-one".to_string(),
+            "key-two".to_string(),
+            "key-three".to_string(),
+        ]);
+        assert!(auth.revoke("key-two"));
+
+        // Only the revoked key is rejected; siblings remain valid.
+        assert!(auth.verify("key-one"));
+        assert!(!auth.verify("key-two"));
+        assert!(auth.verify("key-three"));
+        assert!(auth.is_revoked("key-two"));
+        assert!(!auth.is_revoked("key-one"));
+        assert!(!auth.is_revoked("key-three"));
+    }
+
+    #[test]
+    fn test_api_key_auth_revoke_idempotent_does_not_affect_others() {
+        let mut auth = ApiKeyAuth::new(vec!["key-one".to_string(), "key-two".to_string()]);
+        assert!(auth.revoke("key-one"));
+        assert!(auth.revoke("key-one"));
+        assert!(auth.revoke("key-one"));
+
+        assert!(!auth.verify("key-one"));
+        assert!(auth.verify("key-two"));
+        assert!(!auth.is_revoked("key-two"));
+    }
+
+    #[test]
     fn test_api_key_auth_revoke_sets_revoked_at() {
         let mut auth = ApiKeyAuth::new(vec!["test-key-123".to_string()]);
         assert!(auth.revoke("test-key-123"));
