@@ -371,6 +371,115 @@ fn test_determine_outcome_applies_exponent() {
     assert_eq!(determine_outcome(&px(5_000_000, -2), &cfg(low_strike)), Ok(0));
 }
 
+// ---------------------------------------------------------------------------
+// Tests: stale feed rejection (issue #2060)
+// ---------------------------------------------------------------------------
+
+/// A stale Pyth feed must be rejected by `validate_price` with `StalePrice`.
+///
+/// The mock feed publishes at `1_700_000_000`; advancing the ledger past the
+/// configured `max_staleness_seconds` makes the price stale.  If the staleness
+/// check were removed from `validate_price`, this test would fail because the
+/// call would return `Ok(())`.
+#[test]
+fn test_stale_pyth_feed_is_rejected() {
+    let e = Env::default();
+    let pyth_addr = e.register(MockPythContract, ());
+    // max_staleness = 60s (the effective cap), confidence 500 bps.
+    let config = oracle_config(&e, pyth_addr, 60, 500);
+
+    // Ledger time is 120s after the mock's publish_time -> stale.
+    e.ledger().set_timestamp(1_700_000_120);
+
+    let price = fetch_pyth_price(&e, &config).unwrap();
+    let result = validate_price(&e, &price, &config);
+    assert_eq!(
+        result,
+        Err(ErrorCode::StalePrice),
+        "a stale Pyth feed must be rejected with StalePrice"
+    );
+}
+
+/// A fresh Pyth feed (age within max_staleness) must be accepted.
+#[test]
+fn test_fresh_pyth_feed_is_accepted() {
+    let e = Env::default();
+    let pyth_addr = e.register(MockPythContract, ());
+    let config = oracle_config(&e, pyth_addr, 60, 500);
+
+    // Ledger time is 30s after publish_time -> fresh.
+    e.ledger().set_timestamp(1_700_000_030);
+
+    let price = fetch_pyth_price(&e, &config).unwrap();
+    assert_eq!(
+        validate_price(&e, &price, &config),
+        Ok(()),
+        "a fresh Pyth feed must be accepted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tests: feeds with differing exponent/decimals (issue #2060)
+// ---------------------------------------------------------------------------
+
+/// Feeds with differing exponents must be scaled correctly and produce the
+/// expected price comparison result.
+///
+/// The same real-world price ($50,000.00) is expressed at three different
+/// exponents; each must normalise to the same 1e-8 strike scale and compare
+/// identically against the strike.
+#[test]
+fn test_differing_exponents_scale_and_compare() {
+    use crate::modules::oracles::{determine_outcome, normalize_price_checked};
+
+    // $50,000.00 expressed at expo -2, -8 and 0.
+    let cases: [(i64, i32); 3] = [
+        (5_000_000, -2),          // 5_000_000 * 10^-2 = 50,000.00
+        (5_000_000_000_000, -8),  // 5e12 * 10^-8 = 50,000.00
+        (50_000, 0),              // 50_000 * 10^0 = 50,000.00
+    ];
+
+    // Strike of $40,000.00 in 1e-8 units -> price is above strike (outcome 0).
+    let low_strike = 4_000_000_000_000i64;
+    // Strike of $60,000.00 in 1e-8 units -> price is below strike (outcome 1).
+    let high_strike = 6_000_000_000_000i64;
+
+    for (raw, expo) in cases {
+        // All three representations must normalise to the same 1e-8 value.
+        let normalised = normalize_price_checked(raw, expo).unwrap();
+        assert_eq!(
+            normalised, 5_000_000_000_000i128,
+            "raw={raw} expo={expo} must scale to 50,000.00 in 1e-8 units"
+        );
+
+        let price = pyth_price(raw, expo);
+
+        let cfg_low = OracleConfig {
+            oracle_address: Address::generate(&e),
+            feed_id: btc_usd_feed_id(&e),
+            min_responses: Some(1),
+            max_staleness_seconds: 3600,
+            max_confidence_bps: 500,
+            strike_price: Some(low_strike),
+        };
+        assert_eq!(
+            determine_outcome(&price, &cfg_low),
+            Ok(0),
+            "raw={raw} expo={expo} must compare above the low strike"
+        );
+
+        let cfg_high = OracleConfig {
+            strike_price: Some(high_strike),
+            ..cfg_low
+        };
+        assert_eq!(
+            determine_outcome(&price, &cfg_high),
+            Ok(1),
+            "raw={raw} expo={expo} must compare below the high strike"
+        );
+    }
+}
+
 #[test]
 fn test_normalize_price_checked_overflow_errors() {
     use crate::errors::ErrorCode;
