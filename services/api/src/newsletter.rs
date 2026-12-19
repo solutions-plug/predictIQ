@@ -881,4 +881,177 @@ mod tests {
         assert_eq!(s.confirm("tok-old"), ConfirmResult::InvalidOrExpired);
         assert_eq!(s.confirm("tok-new"), ConfirmResult::Confirmed);
     }
+
+    // -------------------------------------------------------------------------
+    // #2031: subscribe / confirm / unsubscribe flow coverage
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn subscribe_confirm_unsubscribe_happy_path() {
+        let mut s = store();
+        let (raw, hash) = generate_opaque_unsubscribe_token();
+
+        // Subscribe: only the hash of the confirmation token is persisted.
+        s.subscribe("flow@example.com", &raw);
+        assert_eq!(s.stored_token_hash("flow@example.com"), Some(hash.as_str()));
+        assert!(!s.is_confirmed("flow@example.com"));
+
+        // Confirm with the raw token.
+        assert_eq!(s.confirm(&raw), ConfirmResult::Confirmed);
+        assert!(s.is_confirmed("flow@example.com"));
+
+        // Unsubscribe with a fresh opaque token.
+        let mut tokens = OpaqueTokenStore::new(Duration::from_secs(3600));
+        let subscriber_id = uuid::Uuid::new_v4();
+        let (unsub_raw, unsub_hash) = generate_opaque_unsubscribe_token();
+        tokens.insert(unsub_hash, subscriber_id);
+        assert_eq!(
+            tokens.redeem(&unsub_raw),
+            UnsubscribeTokenResult::Valid { subscriber_id }
+        );
+    }
+
+    #[test]
+    fn confirmation_token_is_never_persisted_in_plaintext() {
+        let mut s = store();
+        let (raw, hash) = generate_opaque_unsubscribe_token();
+        s.subscribe("plain@example.com", &raw);
+
+        let stored = s
+            .stored_token_hash("plain@example.com")
+            .expect("pending entry should exist");
+        assert_ne!(stored, raw);
+        assert!(!stored.contains(&raw));
+        assert_eq!(stored, hash);
+        assert_eq!(stored.len(), 64);
+        assert!(stored.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn duplicate_subscription_keeps_single_pending_entry() {
+        let mut s = store();
+        let (raw1, _) = generate_opaque_unsubscribe_token();
+        let (raw2, _) = generate_opaque_unsubscribe_token();
+
+        s.subscribe("dup@example.com", &raw1);
+        s.subscribe("dup@example.com", &raw2);
+
+        // Only the most recent token is valid; the earlier one is rejected.
+        assert_eq!(s.confirm(&raw1), ConfirmResult::InvalidOrExpired);
+        assert_eq!(s.confirm(&raw2), ConfirmResult::Confirmed);
+        assert!(s.is_confirmed("dup@example.com"));
+    }
+
+    #[test]
+    fn invalid_input_tokens_are_rejected() {
+        let mut s = store();
+        s.subscribe("invalid@example.com", "tok-valid");
+
+        // Empty, whitespace and malformed tokens must not confirm.
+        assert_eq!(s.confirm(""), ConfirmResult::InvalidOrExpired);
+        assert_eq!(s.confirm("   "), ConfirmResult::InvalidOrExpired);
+        assert_eq!(s.confirm("not-a-real-token"), ConfirmResult::InvalidOrExpired);
+        assert!(!s.is_confirmed("invalid@example.com"));
+
+        // The genuine token still works afterwards.
+        assert_eq!(s.confirm("tok-valid"), ConfirmResult::Confirmed);
+    }
+
+    #[test]
+    fn reused_confirmation_token_is_rejected() {
+        let mut s = store();
+        let (raw, _) = generate_opaque_unsubscribe_token();
+        s.subscribe("reuse@example.com", &raw);
+
+        assert_eq!(s.confirm(&raw), ConfirmResult::Confirmed);
+        // Replaying the same token must not confirm again.
+        assert_eq!(s.confirm(&raw), ConfirmResult::AlreadyConfirmed);
+    }
+
+    #[test]
+    fn expired_confirmation_token_is_rejected() {
+        let mut s = TokenStore::new(Duration::from_millis(1));
+        let (raw, _) = generate_opaque_unsubscribe_token();
+        s.subscribe("expired@example.com", &raw);
+        std::thread::sleep(Duration::from_millis(10));
+
+        assert_eq!(s.confirm(&raw), ConfirmResult::InvalidOrExpired);
+        assert!(!s.is_confirmed("expired@example.com"));
+    }
+
+    #[test]
+    fn unknown_confirmation_token_is_rejected() {
+        let mut s = store();
+        let (raw, _) = generate_opaque_unsubscribe_token();
+        assert_eq!(s.confirm(&raw), ConfirmResult::InvalidOrExpired);
+        assert!(!s.is_confirmed("nobody@example.com"));
+    }
+
+    #[test]
+    fn unsubscribe_token_reuse_and_unknown_are_rejected() {
+        let mut tokens = OpaqueTokenStore::new(Duration::from_secs(3600));
+        let subscriber_id = uuid::Uuid::new_v4();
+        let (raw, hash) = generate_opaque_unsubscribe_token();
+        tokens.insert(hash, subscriber_id);
+
+        assert_eq!(
+            tokens.redeem(&raw),
+            UnsubscribeTokenResult::Valid { subscriber_id }
+        );
+        // Reused token is rejected.
+        assert_eq!(tokens.redeem(&raw), UnsubscribeTokenResult::AlreadyUsed);
+
+        // Unknown token is rejected.
+        let (unknown, _) = generate_opaque_unsubscribe_token();
+        assert_eq!(
+            tokens.redeem(&unknown),
+            UnsubscribeTokenResult::InvalidOrExpired
+        );
+    }
+
+    #[test]
+    fn unsubscribe_token_expiry_is_enforced() {
+        let mut tokens = OpaqueTokenStore::new(Duration::from_millis(1));
+        let subscriber_id = uuid::Uuid::new_v4();
+        let (raw, hash) = generate_opaque_unsubscribe_token();
+        tokens.insert(hash, subscriber_id);
+        std::thread::sleep(Duration::from_millis(10));
+
+        assert_eq!(
+            tokens.redeem(&raw),
+            UnsubscribeTokenResult::InvalidOrExpired
+        );
+    }
+
+    /// The SQL schema must keep storing only the SHA-256 hex digest of the
+    /// confirmation token (never the raw token), matching `TokenStore`.
+    #[test]
+    fn newsletter_schema_matches_module_expectations() {
+        let schema = include_str!("../sql/newsletter_schema.sql");
+
+        // Table and the columns the module relies on.
+        assert!(schema.contains("CREATE TABLE IF NOT EXISTS newsletter_subscribers"));
+        for column in [
+            "email TEXT NOT NULL UNIQUE",
+            "source TEXT NOT NULL DEFAULT 'direct'",
+            "confirmed BOOLEAN NOT NULL DEFAULT FALSE",
+            "confirmation_token TEXT",
+            "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+            "confirmed_at TIMESTAMPTZ",
+            "unsubscribed_at TIMESTAMPTZ",
+        ] {
+            assert!(schema.contains(column), "schema missing column: {column}");
+        }
+
+        // The CHECK constraint enforces a 64-char lowercase hex digest, i.e.
+        // SHA-256 hex — the same shape produced by `hash_unsubscribe_token`.
+        assert!(schema.contains("chk_newsletter_confirmation_token_hash"));
+        assert!(schema.contains("confirmation_token ~ '^[0-9a-f]{64}$'"));
+
+        // A generated hash satisfies the constraint's shape.
+        let (raw, hash) = generate_opaque_unsubscribe_token();
+        assert_eq!(hash.len(), 64);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(hash, raw);
+    }
 }
