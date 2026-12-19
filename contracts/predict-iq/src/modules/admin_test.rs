@@ -336,3 +336,167 @@ fn test_initialize_accepts_max_base_fee() {
     let result = client.try_initialize(&admin, &10_000);
     assert!(result.is_ok());
 }
+
+// --- Guardian rotation and pause/unpause authorization (issue #2068) ---
+//
+// Rotating the guardian must revoke the previous guardian's authority, and
+// pause/unpause must be accepted from the admin or the current guardian while
+// every other caller is rejected with `NotAuthorized`.
+
+#[test]
+fn test_guardian_rotation_old_guardian_loses_authority() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let old_guardian = Address::generate(&e);
+    let new_guardian = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, old_guardian.clone()).unwrap();
+        assert_eq!(get_guardian(&e).unwrap(), old_guardian);
+
+        // Rotate the guardian.
+        set_guardian(&e, new_guardian.clone()).unwrap();
+        assert_eq!(get_guardian(&e).unwrap(), new_guardian);
+
+        // The new guardian holds authority.
+        assert!(require_guardian(&e).is_ok());
+
+        // The old guardian no longer holds authority.
+        let result = crate::modules::circuit_breaker::pause_as(&e, old_guardian.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+        let result = crate::modules::circuit_breaker::unpause_as(&e, old_guardian.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
+
+#[test]
+fn test_pause_and_unpause_by_admin() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        crate::modules::circuit_breaker::pause_as(&e, admin.clone()).unwrap();
+        assert_eq!(
+            crate::modules::circuit_breaker::get_state(&e),
+            crate::types::CircuitBreakerState::Paused
+        );
+
+        crate::modules::circuit_breaker::unpause_as(&e, admin.clone()).unwrap();
+        assert_eq!(
+            crate::modules::circuit_breaker::get_state(&e),
+            crate::types::CircuitBreakerState::Closed
+        );
+    });
+}
+
+#[test]
+fn test_pause_and_unpause_by_guardian() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        crate::modules::circuit_breaker::pause_as(&e, guardian.clone()).unwrap();
+        assert_eq!(
+            crate::modules::circuit_breaker::get_state(&e),
+            crate::types::CircuitBreakerState::Paused
+        );
+
+        crate::modules::circuit_breaker::unpause_as(&e, guardian.clone()).unwrap();
+        assert_eq!(
+            crate::modules::circuit_breaker::get_state(&e),
+            crate::types::CircuitBreakerState::Closed
+        );
+    });
+}
+
+#[test]
+fn test_pause_and_unpause_reject_unauthorized_caller() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+    let stranger = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        let result = crate::modules::circuit_breaker::pause_as(&e, stranger.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+        let result = crate::modules::circuit_breaker::unpause_as(&e, stranger.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
+
+#[test]
+fn test_set_guardian_rejects_unauthorized_caller() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+    let stranger = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        // Only the admin may rotate the guardian; the guardian itself and any
+        // other caller are rejected.
+        let result = set_guardian(&e, stranger.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
+
+#[test]
+fn test_set_governance_token_rejects_unauthorized_caller() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+    let token = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        let result = set_governance_token(&e, token.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
+
+#[test]
+fn test_propose_admin_rejects_unauthorized_caller() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+    let new_admin = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        let result = propose_admin(&e, new_admin.clone());
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
+
+#[test]
+fn test_cancel_admin_transfer_rejects_unauthorized_caller() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        let result = cancel_admin_transfer(&e);
+        assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
