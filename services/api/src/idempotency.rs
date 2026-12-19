@@ -436,4 +436,86 @@ mod tests {
         store.complete("u", "/r", "k", resp("done"));
         assert!(matches!(store.begin("u", "/r", "k", b"x").unwrap(), BeginOutcome::Replay(r) if r.body == "done"));
     }
+
+    // ── First-request storage / TTL expiry / key validation ──────────────────
+
+    #[test]
+    fn first_request_is_stored_and_replayed() {
+        let store = IdempotencyStore::new(Duration::from_secs(300));
+        assert_eq!(store.begin("u", "/r", "k", b"payload").unwrap(), BeginOutcome::Proceed);
+        store.complete("u", "/r", "k", resp("stored"));
+
+        let replayed = match store.begin("u", "/r", "k", b"payload").unwrap() {
+            BeginOutcome::Replay(r) => r,
+            other => panic!("expected replay, got {:?}", other),
+        };
+        assert_eq!(replayed.body, "stored");
+        assert_eq!(replayed.status, 200);
+    }
+
+    #[test]
+    fn expired_entry_is_not_replayed_and_can_be_reclaimed() {
+        let store = IdempotencyStore::new(Duration::from_millis(20));
+        assert_eq!(store.begin("u", "/r", "k", b"payload").unwrap(), BeginOutcome::Proceed);
+        store.complete("u", "/r", "k", resp("stale"));
+
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Expired entries are not replayed: the key is re-claimed for execution.
+        assert_eq!(store.begin("u", "/r", "k", b"payload").unwrap(), BeginOutcome::Proceed);
+        store.complete("u", "/r", "k", resp("fresh"));
+        assert!(matches!(
+            store.begin("u", "/r", "k", b"payload").unwrap(),
+            BeginOutcome::Replay(r) if r.body == "fresh"
+        ));
+    }
+
+    #[test]
+    fn get_returns_none_after_ttl_expiry() {
+        let store = IdempotencyStore::new(Duration::from_millis(20));
+        store.set("u", "/r", "k", resp("stale"));
+        assert!(store.get("u", "/r", "k").unwrap().is_some());
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(store.get("u", "/r", "k").unwrap().is_none());
+    }
+
+    #[test]
+    fn cross_user_replay_is_rejected() {
+        let store = IdempotencyStore::new(Duration::from_secs(300));
+        store.set("victim", "/r", "k", resp("secret"));
+        let scoped = IdempotencyStore::scoped_key("victim", "/r", "k");
+
+        assert_eq!(
+            store.check_cross_user("attacker", &scoped),
+            Err(IdempotencyError::CrossUserCollision)
+        );
+        assert_eq!(store.check_cross_user("victim", &scoped), Ok(None));
+    }
+
+    /// Mirrors the middleware's header validation: trimmed, non-empty, <= MAX_KEY_LEN.
+    fn valid_idempotency_key(value: Option<&str>) -> Option<String> {
+        value
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= MAX_KEY_LEN)
+    }
+
+    #[test]
+    fn missing_or_malformed_idempotency_keys_are_ignored() {
+        // Missing header.
+        assert_eq!(valid_idempotency_key(None), None);
+        // Empty / whitespace-only header.
+        assert_eq!(valid_idempotency_key(Some("")), None);
+        assert_eq!(valid_idempotency_key(Some("   ")), None);
+        // Over-long header.
+        let too_long = "k".repeat(MAX_KEY_LEN + 1);
+        assert_eq!(valid_idempotency_key(Some(&too_long)), None);
+        // Valid key is trimmed and accepted.
+        assert_eq!(valid_idempotency_key(Some("  key-1  ")), Some("key-1".to_string()));
+        assert_eq!(
+            valid_idempotency_key(Some(&"k".repeat(MAX_KEY_LEN))),
+            Some("k".repeat(MAX_KEY_LEN))
+        );
+    }
 }

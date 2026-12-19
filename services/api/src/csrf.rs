@@ -52,6 +52,28 @@ use axum::{
     response::Response,
 };
 
+/// Name of the double-submit CSRF cookie issued by the frontend proxy.
+pub const CSRF_COOKIE_NAME: &str = "csrf_token";
+
+/// Name of the header that must echo the CSRF cookie value.
+pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
+
+/// Routes that are exempt from the double-submit token check.
+///
+/// Every entry here is a state-changing route that is deliberately allowed to
+/// skip the cookie/header comparison.  Adding a route to this list without a
+/// matching entry in `tests/csrf_tests.rs` fails the test suite.
+pub const CSRF_EXEMPT_ROUTES: &[&str] = &[
+    // Public newsletter signup: no session cookie exists, so there is no
+    // credential for a cross-site attacker to ride on.
+    "/api/v1/newsletter/subscribe",
+];
+
+/// Returns `true` when `path` is on the CSRF exemption list.
+pub fn is_csrf_exempt(path: &str) -> bool {
+    CSRF_EXEMPT_ROUTES.iter().any(|exempt| *exempt == path)
+}
+
 /// Configuration for the CSRF protection middleware.
 ///
 /// Construct this from the application's CORS allowed-origins list so that
@@ -63,6 +85,26 @@ pub struct CsrfConfig {
     ///
     /// Values are matched case-insensitively against the `Origin` header.
     pub allowed_origins: Vec<String>,
+}
+
+impl CsrfConfig {
+    /// Build a config from the CORS allowed-origins list.
+    pub fn new(allowed_origins: Vec<String>) -> Self {
+        Self { allowed_origins }
+    }
+}
+
+/// Extract a named cookie value from a `Cookie` header value.
+fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    cookie_header.split(';').find_map(|pair| {
+        let pair = pair.trim();
+        let (key, value) = pair.split_once('=')?;
+        if key.trim() == name {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
 }
 
 /// CSRF protection middleware.
@@ -111,6 +153,10 @@ pub async fn csrf_protection_middleware(
 
     // ── 3. State-changing methods: validate Origin / Referer ──────────────────
 
+    // Exempt routes skip the double-submit token check (they still get the
+    // Origin/Referer validation below).
+    let exempt = is_csrf_exempt(request.uri().path());
+
     // Helper: check whether `value` starts with (or equals) any allowed origin.
     let is_allowed = |value: &str| -> bool {
         let value_lc = value.to_lowercase();
@@ -140,7 +186,7 @@ pub async fn csrf_protection_middleware(
 
     // No `Origin` header.  If a `Cookie` header is present the request comes
     // from a browser context; fall back to `Referer` validation.
-    if headers.contains_key("cookie") {
+    if let Some(cookie_header) = headers.get("cookie").and_then(|v| v.to_str().ok()) {
         if let Some(referer_val) = headers.get("referer").and_then(|v| v.to_str().ok()) {
             if !is_allowed(referer_val) {
                 tracing::warn!(
@@ -149,6 +195,33 @@ pub async fn csrf_protection_middleware(
                     "CSRF: rejected request with non-matching Referer and Cookie present"
                 );
                 return Err(StatusCode::FORBIDDEN);
+            }
+        }
+
+        // Double-submit token check: a browser request carrying a CSRF cookie
+        // must echo the same value in the CSRF header.  Exempt routes skip it.
+        if !exempt {
+            if let Some(cookie_token) = cookie_value(cookie_header, CSRF_COOKIE_NAME) {
+                let header_token = headers
+                    .get(CSRF_HEADER_NAME)
+                    .and_then(|v| v.to_str().ok());
+                match header_token {
+                    None => {
+                        tracing::warn!(
+                            method = %method,
+                            "CSRF: rejected request with CSRF cookie but missing CSRF header"
+                        );
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    Some(token) if token != cookie_token => {
+                        tracing::warn!(
+                            method = %method,
+                            "CSRF: rejected request with mismatched CSRF token"
+                        );
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    Some(_) => {}
+                }
             }
         }
         // Referer absent or allowed — pass through.
@@ -168,12 +241,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_config() -> Arc<CsrfConfig> {
-        Arc::new(CsrfConfig {
-            allowed_origins: vec![
-                "https://app.predictiq.com".to_string(),
-                "https://staging.predictiq.com".to_string(),
-            ],
-        })
+        Arc::new(CsrfConfig::new(vec![
+            "https://app.predictiq.com".to_string(),
+            "https://staging.predictiq.com".to_string(),
+        ]))
     }
 
     /// Build a router with the CSRF middleware applied to a state-changing route.

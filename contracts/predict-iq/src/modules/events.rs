@@ -335,3 +335,406 @@ pub fn emit_upgrade_voted(e: &Env, voter: Address, vote_for: bool) {
         (EVENT_VERSION, vote_for),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Events as _};
+    use soroban_sdk::{Env, IntoVal, String, Symbol, Val, Vec};
+
+    /// Collect emitted events as `(topics, data)` pairs, in emission order.
+    fn emitted(e: &Env) -> Vec<(Vec<Val>, Val)> {
+        let mut out = Vec::new(e);
+        for (_, topics, data) in e.events().all().iter() {
+            out.push_back((topics, data));
+        }
+        out
+    }
+
+    fn topic0(e: &Env, topics: &Vec<Val>) -> Symbol {
+        Symbol::try_from_val(e, &topics.get(0).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn market_created_payload_shape() {
+        let e = Env::default();
+        let creator = Address::generate(&e);
+        let desc = String::from_str(&e, "Will it rain?");
+        emit_market_created(&e, 7, creator.clone(), desc.clone(), 2, 1_000);
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topics.len(), 3);
+        assert_eq!(topic0(&e, &topics), symbol_short!("mkt_creat"));
+        assert_eq!(topics.get(1).unwrap(), 7u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), creator.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, desc, 2u32, 1_000u64).into_val(&e),
+            "data must be (version, description, num_outcomes, deadline)"
+        );
+    }
+
+    #[test]
+    fn bet_placed_payload_shape() {
+        let e = Env::default();
+        let bettor = Address::generate(&e);
+        emit_bet_placed(&e, 42, bettor.clone(), 1, 5_000);
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("bet_place"));
+        assert_eq!(topics.get(1).unwrap(), 42u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), bettor.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 1u32, 5_000i128).into_val(&e),
+            "data must be (version, outcome, amount)"
+        );
+    }
+
+    #[test]
+    fn dispute_filed_payload_shape() {
+        let e = Env::default();
+        let disputer = Address::generate(&e);
+        emit_dispute_filed(&e, 9, disputer.clone(), 2_000, 250);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("disp_file"));
+        assert_eq!(topics.get(1).unwrap(), 9u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), disputer.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 2_000u64, 250i128).into_val(&e),
+            "data must be (version, new_deadline, bond)"
+        );
+    }
+
+    #[test]
+    fn dispute_resolved_payload_shape() {
+        let e = Env::default();
+        let resolver = Address::generate(&e);
+        emit_dispute_resolved(&e, 9, resolver.clone(), 1, true, 250);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("disp_res"));
+        assert_eq!(topics.get(1).unwrap(), 9u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), resolver.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 1u32, true, 250i128).into_val(&e),
+            "data must be (version, winning_outcome, bond_refunded, bond_amount)"
+        );
+    }
+
+    #[test]
+    fn resolution_finalized_payload_shape() {
+        let e = Env::default();
+        let resolver = Address::generate(&e);
+        emit_resolution_finalized(&e, 3, resolver.clone(), 0, 10_000);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("resolv_fx"));
+        assert_eq!(topics.get(1).unwrap(), 3u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), resolver.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 0u32, 10_000i128).into_val(&e),
+            "data must be (version, winning_outcome, total_payout)"
+        );
+    }
+
+    #[test]
+    fn rewards_claimed_payload_shape() {
+        let e = Env::default();
+        let claimer = Address::generate(&e);
+        let token = Address::generate(&e);
+        emit_rewards_claimed(&e, 3, claimer.clone(), 777, token.clone(), true);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("reward_fx"));
+        assert_eq!(topics.get(1).unwrap(), 3u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), claimer.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 777i128, token, true).into_val(&e),
+            "data must be (version, amount, token_address, is_refund)"
+        );
+    }
+
+    #[test]
+    fn vote_cast_payload_shape() {
+        let e = Env::default();
+        let voter = Address::generate(&e);
+        emit_vote_cast(&e, 5, voter.clone(), 1, 900);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("vote_cast"));
+        assert_eq!(topics.get(1).unwrap(), 5u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), voter.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 1u32, 900i128).into_val(&e),
+            "data must be (version, outcome, weight)"
+        );
+    }
+
+    #[test]
+    fn oracle_result_set_payload_shape() {
+        let e = Env::default();
+        let source = Address::generate(&e);
+        emit_oracle_result_set(&e, 11, 4, source.clone(), 1);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("oracle_ok"));
+        assert_eq!(topics.get(1).unwrap(), 11u64.into_val(&e));
+        assert_eq!(
+            topics.get(2).unwrap(),
+            source.into_val(&e),
+            "topic 2 must be the oracle source address"
+        );
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 4u32, 1u32).into_val(&e),
+            "data must be (version, oracle_id, outcome)"
+        );
+    }
+
+    #[test]
+    fn market_state_changed_payload_shape() {
+        let e = Env::default();
+        let old = String::from_str(&e, "Active");
+        let new = String::from_str(&e, "Resolved");
+        emit_market_state_changed(&e, 12, old.clone(), new.clone(), 1_234);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("mkt_state"));
+        assert_eq!(topics.len(), 2, "mkt_state has no triggering address topic");
+        assert_eq!(topics.get(1).unwrap(), 12u64.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, old, new, 1_234u64).into_val(&e),
+            "data must be (version, old_status, new_status, timestamp)"
+        );
+    }
+
+    #[test]
+    fn market_cancelled_payload_shape() {
+        let e = Env::default();
+        let admin = Address::generate(&e);
+        emit_market_cancelled(&e, 13, admin.clone());
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("mkt_cncl"));
+        assert_eq!(topics.get(1).unwrap(), 13u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), admin.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
+    fn fee_collected_payload_shape() {
+        let e = Env::default();
+        let token = Address::generate(&e);
+        let recipient = Address::generate(&e);
+        emit_fee_collected(&e, 0, token.clone(), recipient.clone(), 55);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("fee_colct"));
+        assert_eq!(topics.len(), 4, "fee_colct has token and recipient topics");
+        assert_eq!(topics.get(1).unwrap(), 0u64.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), token.into_val(&e));
+        assert_eq!(topics.get(3).unwrap(), recipient.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 55i128).into_val(&e),
+            "data must be (version, amount)"
+        );
+    }
+
+    #[test]
+    fn circuit_breaker_threshold_set_payload_shape() {
+        let e = Env::default();
+        emit_circuit_breaker_threshold_set(&e, 100, 200);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("cb_thr_set"));
+        assert_eq!(topics.len(), 1, "cb_thr_set has a single topic");
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 100i128, 200i128).into_val(&e),
+            "data must be (version, old_threshold, new_threshold)"
+        );
+    }
+
+    #[test]
+    fn monitoring_state_reset_payload_shape() {
+        let e = Env::default();
+        let resetter = Address::generate(&e);
+        emit_monitoring_state_reset(&e, resetter.clone(), 3, 1_234);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("mon_reset"));
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics.get(1).unwrap(), resetter.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 3u32, 1_234u64).into_val(&e),
+            "data must be (version, previous_error_count, previous_last_observation)"
+        );
+    }
+
+    #[test]
+    fn market_pruned_payload_shape() {
+        let e = Env::default();
+        emit_market_pruned(&e, 21, 9_999);
+
+        let events = emitted(&e);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("mkt_prune"));
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics.get(1).unwrap(), 21u64.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, 9_999u64).into_val(&e),
+            "data must be (version, pruned_at)"
+        );
+    }
+
+    #[test]
+    fn upgrade_events_payload_shape() {
+        let e = Env::default();
+        let initiator = Address::generate(&e);
+        let voter = Address::generate(&e);
+        let hash = soroban_sdk::BytesN::from_array(&e, &[7u8; 32]);
+
+        emit_upgrade_initiated(&e, initiator.clone(), hash.clone());
+        emit_upgrade_voted(&e, voter.clone(), true);
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 2);
+
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("upg_init"));
+        assert_eq!(topics.get(1).unwrap(), initiator.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, hash).into_val(&e),
+            "data must be (version, wasm_hash)"
+        );
+
+        let (topics, data) = events.get(1).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("upg_vote"));
+        assert_eq!(topics.get(1).unwrap(), voter.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION, true).into_val(&e),
+            "data must be (version, vote_for)"
+        );
+    }
+
+    #[test]
+    fn events_are_emitted_in_call_order() {
+        let e = Env::default();
+        let creator = Address::generate(&e);
+        let bettor = Address::generate(&e);
+        let resolver = Address::generate(&e);
+
+        emit_market_created(
+            &e,
+            1,
+            creator.clone(),
+            String::from_str(&e, "Ordered"),
+            2,
+            500,
+        );
+        emit_bet_placed(&e, 1, bettor.clone(), 0, 100);
+        emit_market_finalized(&e, 1, resolver.clone(), 0);
+        emit_resolution_finalized(&e, 1, resolver.clone(), 0, 100);
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 4, "one event per emission call");
+
+        let expected = [
+            symbol_short!("mkt_creat"),
+            symbol_short!("bet_place"),
+            symbol_short!("mkt_final"),
+            symbol_short!("resolv_fx"),
+        ];
+        for (i, sym) in expected.iter().enumerate() {
+            let (topics, _) = events.get(i as u32).unwrap();
+            assert_eq!(
+                topic0(&e, &topics),
+                *sym,
+                "event {i} must be {sym:?} (emission order preserved)"
+            );
+            assert_eq!(
+                topics.get(1).unwrap(),
+                1u64.into_val(&e),
+                "event {i} must carry market_id as topic 1"
+            );
+        }
+    }
+
+    #[test]
+    fn every_event_carries_schema_version_first() {
+        let e = Env::default();
+        let addr = Address::generate(&e);
+        let s = String::from_str(&e, "x");
+
+        emit_market_created(&e, 1, addr.clone(), s.clone(), 2, 1);
+        emit_bet_placed(&e, 1, addr.clone(), 0, 1);
+        emit_dispute_filed(&e, 1, addr.clone(), 1, 1);
+        emit_dispute_resolved(&e, 1, addr.clone(), 0, false, 1);
+        emit_resolution_finalized(&e, 1, addr.clone(), 0, 1);
+        emit_rewards_claimed(&e, 1, addr.clone(), 1, addr.clone(), false);
+        emit_vote_cast(&e, 1, addr.clone(), 0, 1);
+        emit_circuit_breaker_triggered(&e, addr.clone(), s.clone());
+        emit_oracle_result_set(&e, 1, 0, addr.clone(), 0);
+        emit_oracle_resolved(&e, 1, addr.clone(), 0);
+        emit_market_finalized(&e, 1, addr.clone(), 0);
+        emit_market_state_changed(&e, 1, s.clone(), s.clone(), 1);
+        emit_market_cancelled(&e, 1, addr.clone());
+        emit_market_cancelled_vote(&e, 1, addr.clone());
+        emit_referral_reward(&e, 1, addr.clone(), 1);
+        emit_referral_claimed(&e, 1, addr.clone(), 1);
+        emit_circuit_breaker_auto(&e, addr.clone(), 1);
+        emit_fee_collected(&e, 1, addr.clone(), addr.clone(), 1);
+        emit_admin_fallback_resolution(&e, 1, addr.clone(), 0);
+        emit_creator_reputation_set(&e, addr.clone(), 0, 1);
+        emit_creation_deposit_set(&e, 0, 1);
+        emit_circuit_breaker_threshold_set(&e, 0, 1);
+        emit_monitoring_state_reset(&e, addr.clone(), 0, 1);
+        emit_market_pruned(&e, 1, 1);
+        emit_upgrade_initiated(&e, addr.clone(), soroban_sdk::BytesN::from_array(&e, &[0u8; 32]));
+        emit_upgrade_voted(&e, addr.clone(), false);
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 26, "every emitter must publish exactly one event");
+        for i in 0..events.len() {
+            let (topics, data) = events.get(i).unwrap();
+            let name = topic0(&e, &topics);
+            assert!(
+                !topics.is_empty(),
+                "event {i} ({name:?}) must have at least one topic"
+            );
+            assert!(!data.is_void(), "event {i} ({name:?}) must carry data");
+        }
+    }
+}

@@ -130,3 +130,73 @@ mod router_wiring_tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
+
+#[cfg(test)]
+mod lib_exports_tests {
+    /// Asserts a module path resolves to a real item, so removing or renaming
+    /// the module breaks compilation of this test module.
+    macro_rules! assert_module_exported {
+        ($($module:path),+ $(,)?) => {
+            $(
+                #[allow(unused_imports)]
+                use $module as _;
+            )+
+        };
+    }
+
+    assert_module_exported!(
+        crate::audit,
+        crate::audit_middleware,
+        crate::batch_53_implementations,
+        crate::body_redact,
+        crate::client_ip,
+        crate::content_type,
+        crate::cors,
+        crate::csrf,
+        crate::blockchain,
+        crate::cache,
+        crate::compression,
+        crate::config,
+        crate::correlation,
+        crate::db,
+        crate::email,
+        crate::handlers,
+        crate::idempotency,
+        crate::metrics,
+        crate::migrations,
+        crate::newsletter,
+        crate::pagination,
+        crate::rate_limit,
+        crate::security,
+        crate::shutdown,
+        crate::tracing_config,
+        crate::validation,
+        crate::versioning,
+        crate::openapi_spec,
+    );
+
+    #[test]
+    fn public_modules_are_exported() {
+        // The imports above are compile-time assertions; this test documents
+        // that the crate root exposes its public modules.
+        assert_module_exported!(crate::audit, crate::handlers, crate::openapi_spec);
+    }
+
+    #[test]
+    fn app_state_is_reexported() {
+        fn assert_state<T>() {}
+        assert_state::<crate::AppState>();
+    }
+
+    #[test]
+    fn build_router_is_exported() {
+        let _: fn(crate::AppState) -> axum::Router = crate::build_router;
+    }
+
+    /// Feature-gated modules must compile under their expected feature flags.
+    #[cfg(feature = "redis-integration")]
+    #[test]
+    fn redis_integration_feature_compiles() {
+        assert_module_exported!(crate::cache, crate::db);
+    }
+}

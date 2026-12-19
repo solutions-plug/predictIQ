@@ -361,4 +361,108 @@ mod tests {
             "All templates must be valid at startup"
         );
     }
+
+    // ── Issue #2109: startup validation and render guard coverage ─────────────
+
+    /// Fixtures mirroring those used by `validate_all_templates`, so tests render
+    /// the built-in templates with representative, valid data.
+    fn startup_fixtures() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "newsletter_confirmation",
+                json!({
+                    "confirm_url": "https://example.com/confirm?token=startup-check",
+                    "email": "startup@example.com"
+                }),
+            ),
+            (
+                "waitlist_confirmation",
+                json!({
+                    "email": "startup@example.com"
+                }),
+            ),
+            (
+                "contact_form_auto_response",
+                json!({
+                    "name": "Startup Check",
+                    "subject": "Startup Check",
+                    "message": "Startup validation render."
+                }),
+            ),
+            (
+                "welcome_email",
+                json!({
+                    "name": "Startup Check",
+                    "dashboard_url": "https://example.com/dashboard",
+                    "help_url": "https://example.com/help",
+                    "unsubscribe_url": "https://example.com/unsubscribe"
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn new_succeeds_and_registers_all_builtin_templates() {
+        let engine = EmailTemplateEngine::new().expect("startup validation must succeed");
+        for (name, data) in startup_fixtures() {
+            let html = engine
+                .render(name, &data)
+                .unwrap_or_else(|e| panic!("built-in template '{name}' failed to render: {e}"));
+            assert!(!html.is_empty(), "template '{name}' rendered empty output");
+        }
+    }
+
+    #[test]
+    fn render_succeeds_for_normal_context() {
+        let engine = EmailTemplateEngine::new().unwrap();
+        let data = json!({
+            "confirm_url": "https://example.com/confirm?token=normal",
+            "email": "normal@example.com"
+        });
+        let html = engine
+            .render("newsletter_confirmation", &data)
+            .expect("normal-sized context should render");
+        assert!(html.contains("normal@example.com"));
+    }
+
+    #[test]
+    fn render_rejects_oversized_context_with_limit_error() {
+        let engine = EmailTemplateEngine::new().unwrap();
+        let data = json!({
+            "confirm_url": "https://example.com/confirm",
+            "email": "x".repeat(70_000)
+        });
+        let err = engine
+            .render("newsletter_confirmation", &data)
+            .expect_err("oversized context must be rejected");
+        assert!(
+            err.to_string().contains("64 KB limit"),
+            "error should mention the 64 KB limit, got: {err}"
+        );
+    }
+
+    #[test]
+    fn strict_mode_rejects_missing_variable() {
+        let engine = EmailTemplateEngine::new().unwrap();
+        // newsletter_confirmation requires both confirm_url and email.
+        let data = json!({ "email": "only-email@example.com" });
+        let err = engine
+            .render("newsletter_confirmation", &data)
+            .expect_err("strict mode must reject a missing variable");
+        assert!(
+            err.to_string().contains("newsletter_confirmation"),
+            "error should identify the template, got: {err}"
+        );
+    }
+
+    #[test]
+    fn render_unknown_template_returns_error() {
+        let engine = EmailTemplateEngine::new().unwrap();
+        let data = json!({ "email": "user@example.com" });
+        let result = engine.render("does_not_exist", &data);
+        assert!(
+            result.is_err(),
+            "rendering an unregistered template must return Err, not panic"
+        );
+    }
 }

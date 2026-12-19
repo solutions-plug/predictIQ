@@ -443,6 +443,59 @@ fn test_set_payout_mode_rejected_when_resolved() {
     );
 }
 
+/// Issue #2059: after resolution, a payout-mode change must be rejected and
+/// the stored payout mode must remain unchanged — for both starting modes.
+#[test]
+fn test_set_payout_mode_rejected_after_resolution_both_starting_modes() {
+    for starting_mode in [PayoutMode::Pull, PayoutMode::Push] {
+        let e = Env::default();
+        let (client, contract_id, _, token_address) = setup(&e);
+        let market_id = create_two_outcome_market(&e, &client, &token_address);
+
+        let creator = e.as_contract(&contract_id, || {
+            let market: Market = e
+                .storage()
+                .persistent()
+                .get(&MarketDataKey::Market(market_id))
+                .unwrap();
+            market.creator
+        });
+
+        // Establish the starting payout mode while the market is still Active.
+        client.set_payout_mode(&creator, &market_id, &starting_mode);
+        assert_eq!(
+            get_payout_mode(&e, &contract_id, market_id),
+            starting_mode,
+            "starting payout_mode must be applied before resolution"
+        );
+
+        // Resolve the market.
+        force_status(&e, &contract_id, market_id, MarketStatus::Disputed);
+        e.as_contract(&contract_id, || {
+            crate::modules::disputes::resolve_market(&e, market_id, 0).unwrap();
+        });
+
+        // Attempt to flip the payout mode after resolution.
+        let target_mode = match starting_mode {
+            PayoutMode::Pull => PayoutMode::Push,
+            PayoutMode::Push => PayoutMode::Pull,
+        };
+        let result = client.try_set_payout_mode(&creator, &market_id, &target_mode);
+        assert_eq!(
+            result,
+            Err(Ok(crate::errors::ErrorCode::PayoutModeLocked)),
+            "set_payout_mode must be rejected after resolution (issue #2059)"
+        );
+
+        // Stored payout mode must be unchanged.
+        assert_eq!(
+            get_payout_mode(&e, &contract_id, market_id),
+            starting_mode,
+            "stored payout_mode must remain unchanged after rejected post-resolution change"
+        );
+    }
+}
+
 /// Non-creator must be rejected regardless of market status.
 #[test]
 fn test_set_payout_mode_rejected_for_non_creator() {

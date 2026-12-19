@@ -869,3 +869,293 @@ mod markets_prune_tests {
         assert_eq!(get_creation_fee(&e), 0);
     }
 }
+
+/// Issue #2077: creation-validation and state-transition coverage for the
+/// markets module.  Cases already exercised end-to-end in `markets_test.rs`
+/// (basic creation, single-option rejection, too-many-outcomes) and
+/// `markets_conditional_test.rs` (parent validation, tier access control) are
+/// intentionally not repeated here.
+#[cfg(test)]
+mod markets_validation_tests {
+    use super::*;
+    use crate::modules::admin;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+
+    fn setup(e: &Env) -> (Address, Address) {
+        e.mock_all_auths();
+        let admin_addr = Address::generate(e);
+        admin::set_admin(e, &admin_addr).unwrap();
+        e.storage().persistent().set(
+            &ConfigKey::CircuitBreakerState,
+            &crate::types::CircuitBreakerState::Closed,
+        );
+        (admin_addr, Address::generate(e))
+    }
+
+    fn oracle_config(e: &Env) -> OracleConfig {
+        OracleConfig {
+            oracle_address: Address::generate(e),
+            feed_id: String::from_str(
+                e,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            min_responses: Some(1),
+            max_staleness_seconds: 3600,
+            max_confidence_bps: 100,
+            strike_price: None,
+        }
+    }
+
+    fn options(e: &Env) -> Vec<String> {
+        Vec::from_array(
+            e,
+            [String::from_str(e, "Yes"), String::from_str(e, "No")],
+        )
+    }
+
+    fn create(
+        e: &Env,
+        creator: &Address,
+        token: &Address,
+        deadline: u64,
+        resolution_deadline: u64,
+    ) -> Result<u64, ErrorCode> {
+        create_market(
+            e,
+            creator.clone(),
+            String::from_str(e, "Market"),
+            options(e),
+            deadline,
+            resolution_deadline,
+            oracle_config(e),
+            MarketTier::Basic,
+            token.clone(),
+            0,
+            0,
+        )
+    }
+
+    fn market_count(e: &Env) -> u64 {
+        e.storage().instance().get(&DataKey::MarketCount).unwrap_or(0)
+    }
+
+    // ---- creation validation ----
+
+    #[test]
+    fn create_market_rejects_deadline_in_the_past() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+        e.ledger().set_timestamp(1_000);
+
+        assert_eq!(
+            create(&e, &creator, &token, 1_000, 200_000),
+            Err(ErrorCode::InvalidTimeRange)
+        );
+        assert_eq!(market_count(&e), 0);
+        assert!(get_market(&e, 1).is_none());
+    }
+
+    #[test]
+    fn create_market_rejects_resolution_deadline_before_deadline() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        assert_eq!(
+            create(&e, &creator, &token, 2_000, 1_500),
+            Err(ErrorCode::InvalidTimeRange)
+        );
+        assert_eq!(market_count(&e), 0);
+    }
+
+    #[test]
+    fn create_market_rejects_deadline_gap_below_minimum() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        // 24h minimum gap; one second short must be rejected.
+        assert_eq!(
+            create(&e, &creator, &token, 1_000, 1_000 + 86_399),
+            Err(ErrorCode::InvalidTimeRange)
+        );
+        assert_eq!(market_count(&e), 0);
+    }
+
+    #[test]
+    fn create_market_rejects_empty_option_label() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        let bad_options = Vec::from_array(
+            &e,
+            [String::from_str(&e, "Yes"), String::from_str(&e, "")],
+        );
+        assert_eq!(
+            create_market(
+                &e,
+                creator,
+                String::from_str(&e, "Market"),
+                bad_options,
+                1_000,
+                200_000,
+                oracle_config(&e),
+                MarketTier::Basic,
+                token,
+                0,
+                0,
+            ),
+            Err(ErrorCode::InvalidOptionLength)
+        );
+        assert_eq!(market_count(&e), 0);
+    }
+
+    #[test]
+    fn create_market_rejects_oversized_description() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        let long = String::from_str(&e, &"a".repeat(crate::types::MAX_DESCRIPTION_BYTES as usize + 1));
+        assert_eq!(
+            create_market(
+                &e,
+                creator,
+                long,
+                options(&e),
+                1_000,
+                200_000,
+                oracle_config(&e),
+                MarketTier::Basic,
+                token,
+                0,
+                0,
+            ),
+            Err(ErrorCode::DescriptionTooLong)
+        );
+        assert_eq!(market_count(&e), 0);
+    }
+
+    #[test]
+    fn create_market_rejects_invalid_oracle_config() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        let mut cfg = oracle_config(&e);
+        cfg.feed_id = String::from_str(&e, "not-a-feed-id");
+        assert_eq!(
+            create_market(
+                &e,
+                creator,
+                String::from_str(&e, "Market"),
+                options(&e),
+                1_000,
+                200_000,
+                cfg,
+                MarketTier::Basic,
+                token,
+                0,
+                0,
+            ),
+            Err(ErrorCode::InvalidOracleConfig)
+        );
+        assert_eq!(market_count(&e), 0);
+    }
+
+    #[test]
+    fn create_market_rejects_non_allowlisted_token() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let allowed = Address::generate(&e);
+        let blocked = Address::generate(&e);
+        add_allowed_token(&e, allowed.clone()).unwrap();
+
+        assert_eq!(
+            create(&e, &creator, &blocked, 1_000, 200_000),
+            Err(ErrorCode::TokenNotAllowed)
+        );
+        assert_eq!(market_count(&e), 0);
+
+        // The allowlisted token still succeeds and leaves exactly one market.
+        assert_eq!(create(&e, &creator, &allowed, 1_000, 200_000), Ok(1));
+        assert_eq!(market_count(&e), 1);
+    }
+
+    // ---- state transitions ----
+
+    #[test]
+    fn market_transitions_active_to_pending_to_resolved() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        let id = create(&e, &creator, &token, 1_000, 200_000).unwrap();
+        let market = get_market(&e, id).unwrap();
+        assert_eq!(market.status, MarketStatus::Active);
+        assert!(has_status_index(&e, id, &MarketStatus::Active));
+
+        // Active -> PendingResolution
+        let mut market = market;
+        market.status = MarketStatus::PendingResolution;
+        market.winning_outcome = Some(0);
+        market.pending_resolution_timestamp = Some(1_000);
+        update_market(&e, market);
+
+        assert_eq!(
+            get_market(&e, id).unwrap().status,
+            MarketStatus::PendingResolution
+        );
+        assert!(!has_status_index(&e, id, &MarketStatus::Active));
+        assert!(has_status_index(&e, id, &MarketStatus::PendingResolution));
+
+        // PendingResolution -> Resolved
+        let mut market = get_market(&e, id).unwrap();
+        market.status = MarketStatus::Resolved;
+        market.resolved_at = Some(2_000);
+        update_market(&e, market);
+
+        let resolved = get_market(&e, id).unwrap();
+        assert_eq!(resolved.status, MarketStatus::Resolved);
+        assert_eq!(resolved.winning_outcome, Some(0));
+        assert!(!has_status_index(&e, id, &MarketStatus::PendingResolution));
+        assert!(has_status_index(&e, id, &MarketStatus::Resolved));
+    }
+
+    #[test]
+    fn market_transitions_active_to_cancelled() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        let id = create(&e, &creator, &token, 1_000, 200_000).unwrap();
+
+        let mut market = get_market(&e, id).unwrap();
+        market.status = MarketStatus::Cancelled;
+        update_market(&e, market);
+
+        assert_eq!(get_market(&e, id).unwrap().status, MarketStatus::Cancelled);
+        assert!(!has_status_index(&e, id, &MarketStatus::Active));
+        assert!(has_status_index(&e, id, &MarketStatus::Cancelled));
+    }
+
+    #[test]
+    fn rejected_creation_leaves_no_market_state_behind() {
+        let e = Env::default();
+        let (_, creator) = setup(&e);
+        let token = Address::generate(&e);
+
+        // A rejected creation must not bump the counter, write a market record,
+        // or create a status-index entry.
+        assert!(create(&e, &creator, &token, 1_000, 1_000).is_err());
+        assert_eq!(market_count(&e), 0);
+        assert!(get_market(&e, 1).is_none());
+        assert!(!has_status_index(&e, 1, &MarketStatus::Active));
+        assert!(!e
+            .storage()
+            .persistent()
+            .has(&DataKey::MarketDisputeWindow(1)));
+    }
+}

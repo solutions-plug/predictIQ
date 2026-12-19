@@ -1109,3 +1109,96 @@ fn test_cast_vote_before_dispute_timestamp_fails_with_voting_not_started() {
     let result = client.try_cast_vote(&voter, &market_id, &0, &1000);
     assert_eq!(result, Err(Ok(ErrorCode::VotingNotStarted)));
 }
+
+// ── Tie and zero-vote resolution tests (#2056) ────────────────────────────────
+
+/// A tie between two outcomes (equal tallies, neither reaching the 60%
+/// supermajority) must resolve to `NoMajorityReached`, and the recorded vote
+/// totals must reflect the exact weights cast for each outcome.
+#[test]
+fn test_two_outcome_tie_returns_no_majority_and_records_tallies() {
+    let (e, _admin, _contract_id, client) = setup_test_env();
+
+    let token_admin = Address::generate(&e);
+    let token_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_address = token_id.address();
+    let token_client = token::StellarAssetClient::new(&e, &token_address);
+    client.set_governance_token(&token_address);
+
+    let resolution_deadline = 2000u64;
+    let market_id = create_multi_outcome_market(&client, &e, 2, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    let dispute_timestamp = resolution_deadline + 10_000;
+    let disputer = Address::generate(&e);
+    e.ledger().with_mut(|li| li.timestamp = dispute_timestamp);
+    client.file_dispute(&disputer, &market_id);
+
+    // Equal weights on both outcomes: 5000 vs 5000 → 50% each, below 60%.
+    let voter0 = Address::generate(&e);
+    let voter1 = Address::generate(&e);
+    token_client.mint(&voter0, &5000);
+    token_client.mint(&voter1, &5000);
+    client.cast_vote(&voter0, &market_id, &0, &5000);
+    client.cast_vote(&voter1, &market_id, &1, &5000);
+
+    // Recorded vote totals must match what was cast.
+    assert_eq!(client.get_tally(&market_id, &0), 5000);
+    assert_eq!(client.get_tally(&market_id, &1), 5000);
+
+    e.ledger().with_mut(|li| {
+        li.timestamp = dispute_timestamp + VOTING_PERIOD_SECONDS;
+    });
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::NoMajorityReached)));
+
+    // A tie must not resolve the market.
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, types::MarketStatus::Disputed);
+    assert_eq!(market.winning_outcome, None);
+}
+
+/// A market that closes with zero votes cast must not resolve to any outcome;
+/// finalization must fail and the recorded tallies must all be zero.
+#[test]
+fn test_zero_votes_cast_does_not_resolve_and_tallies_are_zero() {
+    let (e, _admin, _contract_id, client) = setup_test_env();
+
+    let token_admin = Address::generate(&e);
+    let token_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_address = token_id.address();
+    client.set_governance_token(&token_address);
+
+    let resolution_deadline = 2000u64;
+    let market_id = create_multi_outcome_market(&client, &e, 3, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    let dispute_timestamp = resolution_deadline + 10_000;
+    let disputer = Address::generate(&e);
+    e.ledger().with_mut(|li| li.timestamp = dispute_timestamp);
+    client.file_dispute(&disputer, &market_id);
+
+    // No votes are cast during the voting window.
+    e.ledger().with_mut(|li| {
+        li.timestamp = dispute_timestamp + VOTING_PERIOD_SECONDS;
+    });
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert!(result.is_err(), "zero-vote market must not resolve: {:?}", result);
+
+    // Recorded tallies must all be zero.
+    for outcome in 0..3u32 {
+        assert_eq!(client.get_tally(&market_id, &outcome), 0);
+    }
+
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, types::MarketStatus::Disputed);
+    assert_eq!(market.winning_outcome, None);
+}

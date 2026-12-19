@@ -378,4 +378,89 @@ mod tests {
         let stored = markets::get_market(&e, market.id).unwrap();
         assert_eq!(stored.status, MarketStatus::PendingResolution);
     }
+
+    // Issue #2095: dispute-window expiry with post-expiry finalisation.
+    #[test]
+    fn test_finalize_resolution_after_dispute_window_expiry() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_000);
+        let mut market = setup_market(&e);
+        market.status = MarketStatus::PendingResolution;
+        market.winning_outcome = Some(0);
+        market.pending_resolution_timestamp = Some(1_000);
+        markets::set_outcome_stake(&mut market, 0, 500);
+        markets::set_market_for_test(&e, &market);
+
+        // Before the dispute window expires finalisation is rejected.
+        e.ledger().set_timestamp(1_000 + DEFAULT_DISPUTE_WINDOW_SECONDS - 1);
+        assert_eq!(
+            finalize_resolution(&e, market.id),
+            Err(ErrorCode::DisputeWindowStillOpen)
+        );
+        assert_eq!(
+            markets::get_market(&e, market.id).unwrap().status,
+            MarketStatus::PendingResolution
+        );
+
+        // After expiry the market finalises to Resolved.
+        e.ledger().set_timestamp(1_000 + DEFAULT_DISPUTE_WINDOW_SECONDS);
+        assert_eq!(finalize_resolution(&e, market.id), Ok(()));
+        let stored = markets::get_market(&e, market.id).unwrap();
+        assert_eq!(stored.status, MarketStatus::Resolved);
+        assert_eq!(stored.winning_outcome, Some(0));
+        assert_eq!(stored.resolved_at, Some(1_000 + DEFAULT_DISPUTE_WINDOW_SECONDS));
+    }
+
+    // Issue #2095: oracle-driven resolution moves Active -> PendingResolution.
+    #[test]
+    fn test_attempt_oracle_resolution_transitions_to_pending() {
+        let e = Env::default();
+        e.ledger().set_timestamp(10_000);
+        let mut market = setup_market(&e);
+        market.status = MarketStatus::Active;
+        market.resolution_deadline = 5_000;
+        market.dispute_timestamp = None;
+        markets::set_outcome_stake(&mut market, 0, 250);
+        markets::set_market_for_test(&e, &market);
+
+        assert_eq!(attempt_oracle_resolution(&e, market.id), Ok(()));
+        let stored = markets::get_market(&e, market.id).unwrap();
+        assert_eq!(stored.status, MarketStatus::PendingResolution);
+        assert_eq!(stored.winning_outcome, Some(0));
+        assert_eq!(stored.pending_resolution_timestamp, Some(10_000));
+    }
+
+    // Issue #2095: community-vote fallback resolves a Disputed market once the
+    // voting period has elapsed and a 60% majority exists.
+    #[test]
+    fn test_finalize_resolution_disputed_uses_community_votes() {
+        let e = Env::default();
+        e.ledger().set_timestamp(1_000);
+        let mut market = setup_market(&e);
+        market.status = MarketStatus::Disputed;
+        market.dispute_timestamp = Some(1_000);
+        markets::set_outcome_stake(&mut market, 1, 400);
+        markets::set_market_for_test(&e, &market);
+
+        // Community votes favour outcome 1 with a clear majority.
+        voting::set_market_votes_for_test(&e, market.id, 1_000);
+
+        // Voting period still active -> rejected.
+        e.ledger().set_timestamp(1_000 + VOTING_PERIOD_SECONDS - 1);
+        assert_eq!(
+            finalize_resolution(&e, market.id),
+            Err(ErrorCode::TimelockActive)
+        );
+        assert_eq!(
+            markets::get_market(&e, market.id).unwrap().status,
+            MarketStatus::Disputed
+        );
+
+        // After the voting period the community vote resolves the market.
+        e.ledger().set_timestamp(1_000 + VOTING_PERIOD_SECONDS);
+        assert_eq!(finalize_resolution(&e, market.id), Ok(()));
+        let stored = markets::get_market(&e, market.id).unwrap();
+        assert_eq!(stored.status, MarketStatus::Resolved);
+        assert_eq!(stored.winning_outcome, Some(1));
+    }
 }
