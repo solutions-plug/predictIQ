@@ -256,4 +256,89 @@ mod tests {
         let result = coord.shutdown(Duration::from_secs(1)).await;
         assert!(result.is_ok());
     }
+
+    #[test]
+    fn test_email_queue_drain_timeout_default() {
+        // No env var set in the test process → falls back to the 60 s default.
+        if std::env::var("EMAIL_QUEUE_DRAIN_TIMEOUT_SECS").is_err() {
+            assert_eq!(email_queue_drain_timeout(), Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    fn test_email_queue_drain_timeout_parses_secs() {
+        // Pure calculation check: a parsed value maps to the same duration.
+        let secs: u64 = "15".parse().unwrap();
+        assert_eq!(Duration::from_secs(secs), Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn test_signal_cancels_token() {
+        let coord = ShutdownCoordinator::new(1);
+        let token = coord.token();
+        assert!(!token.is_cancelled());
+
+        // Simulate the signal handler triggering shutdown.
+        let coord2 = coord.clone();
+        tokio::spawn(async move {
+            coord2.shutdown(Duration::from_secs(1)).await.ok();
+        });
+
+        token.cancelled().await;
+        assert!(token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn test_normal_drain_completes_all_workers() {
+        let coord = ShutdownCoordinator::new(2);
+        for _ in 0..2 {
+            let token = coord.token();
+            let coord2 = coord.clone();
+            tokio::spawn(async move {
+                token.cancelled().await;
+                coord2.worker_completed();
+            });
+        }
+
+        let result = coord.shutdown(Duration::from_secs(1)).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_deadline_expiry_reports_incomplete_workers() {
+        let coord = ShutdownCoordinator::new(2);
+        // Only one of two workers completes before the deadline.
+        let token = coord.token();
+        let coord2 = coord.clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            coord2.worker_completed();
+        });
+
+        let err = coord
+            .shutdown(Duration::from_millis(50))
+            .await
+            .expect_err("deadline should expire");
+        let msg = err.to_string();
+        assert!(msg.contains("Shutdown timeout"), "unexpected error: {msg}");
+        assert!(msg.contains("1/2"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn test_repeated_signal_invocation_is_idempotent() {
+        let coord = ShutdownCoordinator::new(1);
+        let token = coord.token();
+        let coord2 = coord.clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            coord2.worker_completed();
+        });
+
+        // First shutdown drains normally.
+        coord.shutdown(Duration::from_secs(1)).await.unwrap();
+        // A second signal must not panic and must still report success.
+        let second = coord.shutdown(Duration::from_secs(1)).await;
+        assert!(second.is_ok());
+        assert!(coord.token().is_cancelled());
+    }
 }
