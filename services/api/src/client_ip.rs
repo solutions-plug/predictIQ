@@ -215,4 +215,108 @@ mod tests {
         let ip = extract_client_ip(&peer, Some("203.0.113.50"), Some("203.0.113.51"), &[]);
         assert_eq!(ip, peer);
     }
+
+    #[test]
+    fn trust_proxy_off_ignores_forwarded_headers() {
+        // With no trusted proxies configured, forwarded headers must never be
+        // honoured even when they contain well-formed IPs.
+        let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
+        let ip = extract_client_ip(
+            &peer,
+            Some("198.51.100.1, 198.51.100.2"),
+            Some("198.51.100.3"),
+            &[],
+        );
+        assert_eq!(ip, peer);
+    }
+
+    #[test]
+    fn trust_proxy_off_ignores_forwarded_headers_for_ipv6_peer() {
+        let peer = IpAddr::V6("2001:db8::1".parse().unwrap());
+        let ip = extract_client_ip(&peer, Some("2001:db8::2"), Some("2001:db8::3"), &[]);
+        assert_eq!(ip, peer);
+    }
+
+    #[test]
+    fn empty_xff_falls_back_to_x_real_ip() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6));
+        let ip = extract_client_ip(&peer, Some(""), Some("198.51.100.2"), &trusted());
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
+    }
+
+    #[test]
+    fn empty_xff_and_x_real_ip_fall_back_to_peer() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
+        let ip = extract_client_ip(&peer, Some(""), Some(""), &trusted());
+        assert_eq!(ip, peer);
+    }
+
+    #[test]
+    fn malformed_xff_falls_back_to_x_real_ip() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+        let ip = extract_client_ip(&peer, Some("garbage, 10.0.0.1"), Some("198.51.100.3"), &trusted());
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)));
+    }
+
+    #[test]
+    fn malformed_x_real_ip_falls_back_to_peer() {
+        let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+        let ip = extract_client_ip(&peer, None, Some("not-an-ip"), &trusted());
+        assert_eq!(ip, peer);
+    }
+
+    #[test]
+    fn ipv6_xff_from_trusted_proxy_is_extracted() {
+        let cidrs = vec!["::1/128".to_owned()];
+        let peer = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let ip = extract_client_ip(&peer, Some("2001:db8::42, ::1"), None, &cidrs);
+        assert_eq!(ip, IpAddr::V6("2001:db8::42".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_x_real_ip_from_trusted_proxy_is_extracted() {
+        let cidrs = vec!["::1/128".to_owned()];
+        let peer = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let ip = extract_client_ip(&peer, None, Some("2001:db8::43"), &cidrs);
+        assert_eq!(ip, IpAddr::V6("2001:db8::43".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_cidr_matching_respects_prefix_length() {
+        let cidrs = vec!["2001:db8::/32".to_owned()];
+        assert!(is_trusted_proxy(&IpAddr::V6("2001:db8::1".parse().unwrap()), &cidrs));
+        assert!(!is_trusted_proxy(&IpAddr::V6("2001:db9::1".parse().unwrap()), &cidrs));
+    }
+
+    #[test]
+    fn ipv4_cidr_matching_respects_prefix_length() {
+        let cidrs = vec!["172.16.0.0/12".to_owned()];
+        assert!(is_trusted_proxy(&IpAddr::V4(Ipv4Addr::new(172, 31, 255, 254)), &cidrs));
+        assert!(!is_trusted_proxy(&IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1)), &cidrs));
+    }
+
+    #[test]
+    fn plain_ip_entry_matches_exact_address_only() {
+        let cidrs = vec!["192.0.2.7".to_owned()];
+        assert!(is_trusted_proxy(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), &cidrs));
+        assert!(!is_trusted_proxy(&IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)), &cidrs));
+    }
+
+    #[test]
+    fn invalid_cidr_entries_are_ignored() {
+        let cidrs = vec![
+            "not-a-cidr".to_owned(),
+            "10.0.0.0/99".to_owned(),
+            "::1/129".to_owned(),
+            "10.0.0.0/8".to_owned(),
+        ];
+        assert!(is_trusted_proxy(&IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)), &cidrs));
+        assert!(!is_trusted_proxy(&IpAddr::V4(Ipv4Addr::new(11, 1, 2, 3)), &cidrs));
+    }
+
+    #[test]
+    fn mixed_family_cidr_does_not_match() {
+        let cidrs = vec!["10.0.0.0/8".to_owned()];
+        assert!(!is_trusted_proxy(&IpAddr::V6("::1".parse().unwrap()), &cidrs));
+    }
 }
