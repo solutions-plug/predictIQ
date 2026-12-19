@@ -1226,3 +1226,114 @@ fn test_withdraw_refund_no_bet_returns_bet_not_found() {
         "missing bet must yield BetNotFound or a zero refund"
     );
 }
+
+// =============================================================================
+// Issue #2069: Bet stake limits and payout calculations across multiple outcomes
+// =============================================================================
+
+/// A zero-amount bet must be rejected with InvalidAmount.
+#[test]
+fn test_issue_2069_zero_amount_bet_rejected() {
+    let (env, client, _admin, user, token) = setup_test_with_token();
+
+    env.ledger().set_timestamp(500);
+    let market_id = create_simple_market(&client, &env, &user, &token);
+
+    let result = client.try_place_bet(&user, &market_id, &0, &0, &token, &None);
+    assert_eq!(result, Err(Ok(ErrorCode::InvalidAmount)));
+}
+
+/// A stake one stroop below the configured minimum must be rejected.
+#[test]
+fn test_issue_2069_below_minimum_stake_rejected() {
+    let (env, client, _admin, user, token) = setup_test_with_token();
+
+    env.ledger().set_timestamp(500);
+    let market_id = create_simple_market(&client, &env, &user, &token);
+
+    let min = client.get_minimum_bet_amount();
+    let result = client.try_place_bet(&user, &market_id, &0, &(min - 1), &token, &None);
+    assert_eq!(result, Err(Ok(ErrorCode::InvalidAmount)));
+}
+
+/// A stake far above the minimum (and above the user's balance) must not be
+/// accepted: the transfer fails rather than silently capping the stake.
+#[test]
+fn test_issue_2069_above_maximum_stake_rejected() {
+    let (env, client, _admin, user, token) = setup_test_with_token();
+
+    env.ledger().set_timestamp(500);
+    let market_id = create_simple_market(&client, &env, &user, &token);
+
+    // setup_test_with_token mints 100_000 to the user; 1_000_000_000 exceeds it.
+    let result = client.try_place_bet(&user, &market_id, &0, &1_000_000_000, &token, &None);
+    assert!(result.is_err(), "stake above available balance must be rejected");
+}
+
+/// Winning bet on a multi-outcome market receives the full net pool, while
+/// losing bets on the other outcomes receive nothing.
+#[test]
+fn test_issue_2069_payout_winning_and_losing_multi_outcome() {
+    let (env, client, _admin, user1, token) = setup_test_with_token();
+
+    let user2 = Address::generate(&env);
+    let user3 = Address::generate(&env);
+    let sac = token::StellarAssetClient::new(&env, &token);
+    sac.mint(&user2, &100_000);
+    sac.mint(&user3, &100_000);
+
+    env.ledger().set_timestamp(500);
+
+    let options = Vec::from_array(
+        &env,
+        [
+            String::from_str(&env, "A"),
+            String::from_str(&env, "B"),
+            String::from_str(&env, "C"),
+        ],
+    );
+    let oracle_config = OracleConfig {
+        oracle_address: Address::generate(&env),
+        feed_id: String::from_str(
+            &env,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        min_responses: Some(1),
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+    let market_id = client.create_market(
+        &user1,
+        &String::from_str(&env, "Multi Outcome Market"),
+        &options,
+        &(env.ledger().timestamp() + 1000),
+        &(env.ledger().timestamp() + 2000),
+        &oracle_config,
+        &MarketTier::Basic,
+        &token,
+        &0,
+        &0,
+    );
+
+    // 1% fee (100 bps) is configured by setup_test_with_token.
+    client.place_bet(&user1, &market_id, &0, &1000, &token, &None);
+    client.place_bet(&user2, &market_id, &1, &2000, &token, &None);
+    client.place_bet(&user3, &market_id, &2, &3000, &token, &None);
+
+    // Outcome 0 wins: net stakes are 990 / 1980 / 2970, total_staked = 5940.
+    client.resolve_market(&market_id, &0);
+
+    let winnings = client.claim_winnings(&user1, &market_id);
+    assert_eq!(winnings, 5940, "sole winner takes the full net pool");
+
+    // Losing outcomes must not be claimable.
+    assert_eq!(
+        client.try_claim_winnings(&user2, &market_id),
+        Err(Ok(ErrorCode::NoWinnings))
+    );
+    assert_eq!(
+        client.try_claim_winnings(&user3, &market_id),
+        Err(Ok(ErrorCode::NoWinnings))
+    );
+}
