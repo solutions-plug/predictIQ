@@ -748,6 +748,42 @@ impl Config {
         self.app_env.eq_ignore_ascii_case("production")
     }
 
+    /// Parse a required environment variable, returning an error that names the
+    /// variable when it is missing or empty.
+    pub fn required_var(name: &str) -> Result<String, String> {
+        match env::var(name) {
+            Ok(v) if !v.trim().is_empty() => Ok(v),
+            Ok(_) => Err(format!("{name} is set but empty")),
+            Err(_) => Err(format!("{name} is required but not set")),
+        }
+    }
+
+    /// Parse a required numeric environment variable, returning a descriptive
+    /// error naming the variable when it is missing, empty, or malformed.
+    pub fn required_parsed<T>(name: &str) -> Result<T, String>
+    where
+        T: FromStr,
+    {
+        let raw = Self::required_var(name)?;
+        raw.trim()
+            .parse::<T>()
+            .map_err(|_| format!("{name}={raw:?} is not a valid value"))
+    }
+
+    /// Parse a required URL environment variable, rejecting values that are
+    /// empty or do not start with an `http://` or `https://` scheme.
+    pub fn required_url(name: &str) -> Result<String, String> {
+        let raw = Self::required_var(name)?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Ok(trimmed.to_string())
+        } else {
+            Err(format!(
+                "{name}={raw:?} is not a valid URL (expected http:// or https://)"
+            ))
+        }
+    }
+
     /// Return the raw base64-encoded DER public key used to verify SendGrid
     /// Event Webhook signatures, if configured.
     ///
