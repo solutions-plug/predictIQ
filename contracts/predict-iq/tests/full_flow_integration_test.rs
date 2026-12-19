@@ -284,3 +284,58 @@ fn test_full_flow_payout_distribution_accuracy() {
         "Payout ratio should be approximately 2:1"
     );
 }
+
+#[test]
+fn test_full_flow_mid_flow_cancellation_refunds() {
+    let (env, client, admin, token) = setup_with_token();
+    env.ledger().with_mut(|li| li.timestamp = 1000);
+
+    // 1. Create market
+    let market_id = create_market(&client, &env, &admin, &token);
+
+    // 2. Setup bettors with balances
+    let bettor1 = setup_user_with_balance(&env, &token, 50_000);
+    let bettor2 = setup_user_with_balance(&env, &token, 50_000);
+    let bettor3 = setup_user_with_balance(&env, &token, 50_000);
+    let token_client = token::StellarAssetClient::new(&env, &token);
+
+    // 3. Place bets on different outcomes
+    let bet1_amount = 10_000i128;
+    let bet2_amount = 15_000i128;
+    let bet3_amount = 20_000i128;
+
+    client.place_bet(&bettor1, &market_id, &0, &bet1_amount, &token, &None);
+    client.place_bet(&bettor2, &market_id, &0, &bet2_amount, &token, &None);
+    client.place_bet(&bettor3, &market_id, &1, &bet3_amount, &token, &None);
+
+    // 4. Cancel the market mid-flow (before resolution)
+    client.cancel_market_admin(&market_id);
+
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, predict_iq::types::MarketStatus::Cancelled);
+
+    // 5. Every bettor withdraws their full stake as a refund
+    let refund1 = client.withdraw_refund(&bettor1, &market_id, &0, &token);
+    let refund2 = client.withdraw_refund(&bettor2, &market_id, &0, &token);
+    let refund3 = client.withdraw_refund(&bettor3, &market_id, &1, &token);
+
+    assert_eq!(refund1, bet1_amount);
+    assert_eq!(refund2, bet2_amount);
+    assert_eq!(refund3, bet3_amount);
+
+    // 6. Balances are restored to their pre-bet values
+    assert_eq!(token_client.balance(&bettor1), 50_000);
+    assert_eq!(token_client.balance(&bettor2), 50_000);
+    assert_eq!(token_client.balance(&bettor3), 50_000);
+
+    // 7. Further bets are rejected after cancellation
+    let bet_result = client.try_place_bet(&bettor1, &market_id, &0, &1_000, &token, &None);
+    assert!(bet_result.is_err(), "Bets must be rejected after cancellation");
+
+    // 8. Claims are rejected after cancellation
+    let claim_result = client.try_claim_winnings(&bettor1, &market_id, &token);
+    assert!(
+        claim_result.is_err(),
+        "Claims must be rejected after cancellation"
+    );
+}
