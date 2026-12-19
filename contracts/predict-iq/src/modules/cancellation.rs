@@ -310,3 +310,255 @@ mod cancellation_event_tests {
         });
     }
 }
+
+/// Issue #2070: refund ordering across multiple bettors/outcomes and partial
+/// cancellation. These tests exercise the cancellation entrypoints together
+/// with the reachable refund path (`bets::withdraw_refund`) without touching
+/// any production code.
+#[cfg(test)]
+mod cancellation_refund_tests {
+    use super::*;
+    use crate::modules::admin as admin_mod;
+    use crate::PredictIQ;
+    use soroban_sdk::{
+        testutils::{Address as _, Ledger as _},
+        token, Address, Env, String, Vec,
+    };
+
+    fn setup(e: &Env) -> (Address, Address, Address) {
+        let contract_id = e.register(PredictIQ, ());
+        let admin = Address::generate(e);
+        e.as_contract(&contract_id, || {
+            admin_mod::set_admin(e, admin.clone());
+        });
+        let token_admin = Address::generate(e);
+        let token_id = e.register_stellar_asset_contract_v2(token_admin);
+        let token_address = token_id.address();
+        (contract_id, admin, token_address)
+    }
+
+    fn seed_market(e: &Env, market_id: u64, status: MarketStatus, options: u32) {
+        use crate::types::{Market, OracleConfig};
+        let market = Market {
+            id: market_id,
+            creator: Address::generate(e),
+            status,
+            winning_outcome: None,
+            resolved_at: None,
+            dispute_timestamp: None,
+            pending_resolution_timestamp: None,
+            resolution_deadline: 9_999_999,
+            oracle_config: OracleConfig::default(),
+        };
+        crate::modules::markets::update_market(e, market);
+        let _ = options;
+    }
+
+    /// Refund ordering across multiple bettors and outcomes: every bettor is
+    /// refunded exactly the amount they staked on each outcome, regardless of
+    /// the order in which refunds are withdrawn, and the market's token
+    /// balance is fully drained once all refunds are claimed.
+    #[test]
+    fn refund_ordering_across_multiple_bettors_and_outcomes() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, token_address) = setup(&e);
+        let market_id: u64 = 101;
+
+        let bettor_a = Address::generate(&e);
+        let bettor_b = Address::generate(&e);
+        let bettor_c = Address::generate(&e);
+
+        let token_client = token::StellarAssetClient::new(&e, &token_address);
+        token_client.mint(&bettor_a, &10_000);
+        token_client.mint(&bettor_b, &10_000);
+        token_client.mint(&bettor_c, &10_000);
+
+        e.as_contract(&contract_id, || {
+            seed_market(&e, market_id, MarketStatus::Active, 2);
+
+            // Bettor A stakes on outcome 0 and outcome 1.
+            crate::modules::bets::place_bet(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                0,
+                1_000,
+                token_address.clone(),
+                None,
+            )
+            .unwrap();
+            crate::modules::bets::place_bet(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                1,
+                500,
+                token_address.clone(),
+                None,
+            )
+            .unwrap();
+
+            // Bettor B stakes on outcome 1 only.
+            crate::modules::bets::place_bet(
+                &e,
+                bettor_b.clone(),
+                market_id,
+                1,
+                2_000,
+                token_address.clone(),
+                None,
+            )
+            .unwrap();
+
+            // Bettor C stakes on outcome 0 only.
+            crate::modules::bets::place_bet(
+                &e,
+                bettor_c.clone(),
+                market_id,
+                0,
+                3_000,
+                token_address.clone(),
+                None,
+            )
+            .unwrap();
+
+            // Cancel the market via the admin path.
+            cancel_market_admin(&e, market_id).unwrap();
+
+            // Withdraw refunds in an interleaved order across bettors/outcomes.
+            let r_a0 = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                0,
+                token_address.clone(),
+            )
+            .unwrap();
+            let r_b1 = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_b.clone(),
+                market_id,
+                1,
+                token_address.clone(),
+            )
+            .unwrap();
+            let r_c0 = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_c.clone(),
+                market_id,
+                0,
+                token_address.clone(),
+            )
+            .unwrap();
+            let r_a1 = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                1,
+                token_address.clone(),
+            )
+            .unwrap();
+
+            // Each refund equals the staked amount (no fee on cancellation).
+            assert_eq!(r_a0, 1_000);
+            assert_eq!(r_b1, 2_000);
+            assert_eq!(r_c0, 3_000);
+            assert_eq!(r_a1, 500);
+
+            // A second refund for an already-refunded (bettor, outcome) fails.
+            let again = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                0,
+                token_address.clone(),
+            );
+            assert!(again.is_err());
+        });
+
+        // Contract token balance is fully drained after all refunds.
+        let token_balance = token::Client::new(&e, &token_address).balance(&contract_id);
+        assert_eq!(token_balance, 0);
+    }
+
+    /// Partial cancellation: only the bettors who withdraw are refunded; the
+    /// remaining staked funds stay in the contract until those bettors claim,
+    /// and the market remains Cancelled throughout.
+    #[test]
+    fn partial_cancellation_refunds_only_withdrawn_bettors() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let (contract_id, _admin, token_address) = setup(&e);
+        let market_id: u64 = 102;
+
+        let bettor_a = Address::generate(&e);
+        let bettor_b = Address::generate(&e);
+
+        let token_client = token::StellarAssetClient::new(&e, &token_address);
+        token_client.mint(&bettor_a, &10_000);
+        token_client.mint(&bettor_b, &10_000);
+
+        e.as_contract(&contract_id, || {
+            seed_market(&e, market_id, MarketStatus::Active, 2);
+
+            crate::modules::bets::place_bet(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                0,
+                1_500,
+                token_address.clone(),
+                None,
+            )
+            .unwrap();
+            crate::modules::bets::place_bet(
+                &e,
+                bettor_b.clone(),
+                market_id,
+                0,
+                2_500,
+                token_address.clone(),
+                None,
+            )
+            .unwrap();
+
+            cancel_market_admin(&e, market_id).unwrap();
+
+            // Only bettor A withdraws; bettor B has not yet claimed.
+            let r_a = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_a.clone(),
+                market_id,
+                0,
+                token_address.clone(),
+            )
+            .unwrap();
+            assert_eq!(r_a, 1_500);
+
+            // Market stays Cancelled after a partial refund.
+            let market = crate::modules::markets::get_market(&e, market_id).unwrap();
+            assert_eq!(market.status, MarketStatus::Cancelled);
+        });
+
+        // Bettor B's stake is still held by the contract.
+        let token_balance = token::Client::new(&e, &token_address).balance(&contract_id);
+        assert_eq!(token_balance, 2_500);
+
+        // Bettor B can still withdraw their full refund afterwards.
+        e.as_contract(&contract_id, || {
+            let r_b = crate::modules::bets::withdraw_refund(
+                &e,
+                bettor_b.clone(),
+                market_id,
+                0,
+                token_address.clone(),
+            )
+            .unwrap();
+            assert_eq!(r_b, 2_500);
+        });
+
+        let token_balance_after = token::Client::new(&e, &token_address).balance(&contract_id);
+        assert_eq!(token_balance_after, 0);
+    }
+}
