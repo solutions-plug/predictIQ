@@ -82,3 +82,51 @@ pub fn build_router(state: AppState) -> Router {
     // Apply the body-size middleware exactly once, using the startup-loaded limit.
     compression::apply_body_size_limit(router, body_size_limit)
 }
+
+#[cfg(test)]
+mod router_wiring_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// Builds a router through the public assembly function and asserts that the
+    /// `/health` route is registered and answers with 200.
+    #[tokio::test]
+    async fn health_route_is_registered() {
+        let state = crate::test_support::build_test_state().await;
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// Unknown routes must still be rejected with 404, proving the router is
+    /// wired through `build_router` rather than a catch-all handler.
+    #[tokio::test]
+    async fn unknown_route_returns_not_found() {
+        let state = crate::test_support::build_test_state().await;
+        let app = build_router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/definitely-not-a-route")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}
