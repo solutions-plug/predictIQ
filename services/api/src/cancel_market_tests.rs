@@ -98,8 +98,74 @@ mod cancel_market_tests {
         let response = post_cancel(app(Arc::clone(&state)), 9004).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
+        let status: String = sqlx::query_scalar("SELECT status FROM markets WHERE id = 9004")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled");
+
         // Cleanup
         sqlx::query("DELETE FROM markets WHERE id = 9004")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+    }
+
+    /// Verifies that cancelling an already-resolved market returns 500 and
+    /// leaves the market row untouched.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL + Redis
+    async fn test_cancel_market_already_resolved_returns_500_and_state_unchanged() {
+        let state = build_test_state().await;
+        sqlx::query(
+            "INSERT INTO markets (id, title, status, total_volume, ends_at) \
+             VALUES (9005, 'Resolved Market', 'resolved', 0, NOW() - INTERVAL '1 day')",
+        )
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+        let response = post_cancel(app(Arc::clone(&state)), 9005).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let status: String = sqlx::query_scalar("SELECT status FROM markets WHERE id = 9005")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "resolved");
+
+        // Cleanup
+        sqlx::query("DELETE FROM markets WHERE id = 9005")
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+    }
+
+    /// Verifies that cancelling a market past its deadline returns 500 and
+    /// leaves the market row untouched.
+    #[tokio::test]
+    #[ignore] // Requires PostgreSQL + Redis
+    async fn test_cancel_market_past_deadline_returns_500_and_state_unchanged() {
+        let state = build_test_state().await;
+        sqlx::query(
+            "INSERT INTO markets (id, title, status, total_volume, ends_at) \
+             VALUES (9006, 'Past Deadline Market', 'active', 0, NOW() - INTERVAL '1 day')",
+        )
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+
+        let response = post_cancel(app(Arc::clone(&state)), 9006).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let status: String = sqlx::query_scalar("SELECT status FROM markets WHERE id = 9006")
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(status, "active");
+
+        // Cleanup
+        sqlx::query("DELETE FROM markets WHERE id = 9006")
             .execute(state.db.pool())
             .await
             .unwrap();
