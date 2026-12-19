@@ -1341,3 +1341,291 @@ fn test_oracle_resolution_zero_stake_outcome_rejected() {
     let market = client.get_market(&market_id).unwrap();
     assert_ne!(market.status, types::MarketStatus::Resolved);
 }
+
+// ── Issue #2062: negative transition matrix with stored-state assertions ─────
+
+/// Helper: assert a rejected transition left the stored market untouched.
+fn assert_market_unchanged(
+    client: &PredictIQClient,
+    market_id: u64,
+    expected_status: types::MarketStatus,
+    expected_outcome: Option<u32>,
+) {
+    let market = client.get_market(&market_id).unwrap();
+    assert_eq!(market.status, expected_status);
+    assert_eq!(market.winning_outcome, expected_outcome);
+}
+
+/// Active → Resolved via finalize is illegal and leaves the market Active.
+#[test]
+fn test_negative_active_to_resolved_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::ResolutionNotReady)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Active, None);
+}
+
+/// Active → Disputed is illegal and leaves the market Active.
+#[test]
+fn test_negative_active_to_disputed_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    let disputer = Address::generate(&e);
+    let result = client.try_file_dispute(&disputer, &market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotPendingResolution)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Active, None);
+}
+
+/// Active → PendingResolution before the deadline is illegal; state unchanged.
+#[test]
+fn test_negative_active_to_pending_before_deadline_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    let result = client.try_attempt_oracle_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::ResolutionNotReady)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Active, None);
+}
+
+/// PendingResolution → PendingResolution (second oracle resolution) is illegal.
+#[test]
+fn test_negative_pending_to_pending_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    let result = client.try_attempt_oracle_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotActive)));
+    assert_market_unchanged(
+        &client,
+        market_id,
+        types::MarketStatus::PendingResolution,
+        Some(0),
+    );
+}
+
+/// PendingResolution → Resolved before the dispute window closes is illegal.
+#[test]
+fn test_negative_pending_to_resolved_early_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 1);
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::DisputeWindowStillOpen)));
+    assert_market_unchanged(
+        &client,
+        market_id,
+        types::MarketStatus::PendingResolution,
+        Some(0),
+    );
+}
+
+/// PendingResolution → Disputed after the window closes is illegal.
+#[test]
+fn test_negative_pending_to_disputed_late_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    let disputer = Address::generate(&e);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 259_200 + 1);
+    let result = client.try_file_dispute(&disputer, &market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::DisputeWindowClosed)));
+    assert_market_unchanged(
+        &client,
+        market_id,
+        types::MarketStatus::PendingResolution,
+        Some(0),
+    );
+}
+
+/// Disputed → Resolved before the voting period elapses is illegal.
+#[test]
+fn test_negative_disputed_to_resolved_early_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    let token_admin = Address::generate(&e);
+    let token_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_address = token_id.address();
+    let disputer = funded_disputer(&e, &client, &token_address);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 1000);
+    client.file_dispute(&disputer, &market_id);
+
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 1000 + 259_200 - 1);
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::TimelockActive)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Disputed, Some(0));
+}
+
+/// Disputed → Disputed (second dispute) is illegal.
+#[test]
+fn test_negative_disputed_to_disputed_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+
+    let token_admin = Address::generate(&e);
+    let token_id = e.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_address = token_id.address();
+    let disputer = funded_disputer(&e, &client, &token_address);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 1000);
+    client.file_dispute(&disputer, &market_id);
+
+    let result = client.try_file_dispute(&disputer, &market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotPendingResolution)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Disputed, Some(0));
+}
+
+/// Resolved → Resolved (finalize again) is illegal; state stays Resolved.
+#[test]
+fn test_negative_resolved_to_resolved_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 259_200);
+    client.finalize_resolution(&market_id);
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::CannotChangeOutcome)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Resolved, Some(0));
+}
+
+/// Resolved → Disputed is illegal; state stays Resolved.
+#[test]
+fn test_negative_resolved_to_disputed_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 259_200);
+    client.finalize_resolution(&market_id);
+
+    let disputer = Address::generate(&e);
+    let result = client.try_file_dispute(&disputer, &market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotPendingResolution)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Resolved, Some(0));
+}
+
+/// Resolved → PendingResolution (oracle resolution again) is illegal.
+#[test]
+fn test_negative_resolved_to_pending_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 259_200);
+    client.finalize_resolution(&market_id);
+
+    let result = client.try_attempt_oracle_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotActive)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Resolved, Some(0));
+}
+
+/// Resolved → Resolved via resolve_market is illegal (terminal state).
+#[test]
+fn test_negative_resolved_to_resolved_via_resolve_market_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let resolution_deadline = 2000;
+    let market_id = create_test_market(&client, &e, resolution_deadline);
+
+    client.set_oracle_result(&market_id, &0, &0);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline);
+    client.attempt_oracle_resolution(&market_id);
+    e.ledger().with_mut(|li| li.timestamp = resolution_deadline + 259_200);
+    client.finalize_resolution(&market_id);
+
+    let result = client.try_resolve_market(&market_id, &1);
+    assert_eq!(result, Err(Ok(ErrorCode::CannotChangeOutcome)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Resolved, Some(0));
+}
+
+/// Cancelled → PendingResolution (oracle resolution) is illegal.
+#[test]
+fn test_negative_cancelled_to_pending_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    client.cancel_market_admin(&market_id);
+
+    let result = client.try_attempt_oracle_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotActive)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Cancelled, None);
+}
+
+/// Cancelled → Resolved via finalize is illegal.
+#[test]
+fn test_negative_cancelled_to_resolved_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    client.cancel_market_admin(&market_id);
+
+    let result = client.try_finalize_resolution(&market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::ResolutionNotReady)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Cancelled, None);
+}
+
+/// Cancelled → Disputed is illegal.
+#[test]
+fn test_negative_cancelled_to_disputed_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    client.cancel_market_admin(&market_id);
+
+    let disputer = Address::generate(&e);
+    let result = client.try_file_dispute(&disputer, &market_id);
+    assert_eq!(result, Err(Ok(ErrorCode::MarketNotPendingResolution)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Cancelled, None);
+}
+
+/// Cancelled → Resolved via resolve_market is illegal (terminal state).
+#[test]
+fn test_negative_cancelled_to_resolved_via_resolve_market_state_unchanged() {
+    let (e, _admin, _, client) = setup_test_env();
+    let market_id = create_test_market(&client, &e, 2000);
+
+    client.cancel_market_admin(&market_id);
+
+    let result = client.try_resolve_market(&market_id, &0);
+    assert_eq!(result, Err(Ok(ErrorCode::CannotChangeOutcome)));
+    assert_market_unchanged(&client, market_id, types::MarketStatus::Cancelled, None);
+}
