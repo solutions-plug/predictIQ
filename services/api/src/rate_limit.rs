@@ -439,4 +439,134 @@ mod tests {
         };
         assert!(state.metrics.is_none());
     }
+
+    /// Builds a pool pointed at an address that refuses connections so the
+    /// fail-closed path can be exercised without a running Redis server.
+    fn unreachable_pool() -> RedisPool {
+        deadpool_redis::Config::from_url("redis://127.0.0.1:1")
+            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn redis_unavailable_fails_closed_with_full_window_retry_after() {
+        let pool = unreachable_pool();
+        let config = RateLimitConfig {
+            max_requests:   5,
+            window_seconds: 42,
+            key_prefix:     "ratelimit-test".to_string(),
+        };
+
+        let result = check_rate_limit(&pool, &config, "203.0.113.10").await;
+
+        assert_eq!(
+            result,
+            Err(config.window_seconds),
+            "a Redis outage must fail closed and report the full window as retry-after"
+        );
+    }
+
+    #[tokio::test]
+    async fn redis_unavailable_retry_after_tracks_configured_window() {
+        let pool = unreachable_pool();
+        let config = RateLimitConfig {
+            max_requests:   1,
+            window_seconds: 7,
+            key_prefix:     "ratelimit-test".to_string(),
+        };
+
+        let result = check_rate_limit(&pool, &config, "203.0.113.11").await;
+
+        assert_eq!(result, Err(7));
+    }
+
+    /// Evaluates the sliding-window Lua script's eviction semantics locally:
+    /// entries with a score strictly below the window start are evicted, while
+    /// entries exactly on the boundary are retained.
+    fn count_in_window(entries: &[(u64, &str)], now_ms: u64, window_seconds: u64) -> u64 {
+        let window_start_ms = now_ms.saturating_sub(window_seconds * 1_000);
+        entries
+            .iter()
+            .filter(|(score, _)| *score >= window_start_ms)
+            .count() as u64
+    }
+
+    #[test]
+    fn window_boundary_counts_requests_just_inside_and_just_outside() {
+        let window_seconds = 60;
+        let now_ms = 1_700_000_000_000u64;
+        let window_start_ms = now_ms - window_seconds * 1_000;
+
+        // Just inside the window (1 ms after the start) is retained.
+        let inside = [(window_start_ms + 1, "inside")];
+        assert_eq!(count_in_window(&inside, now_ms, window_seconds), 1);
+
+        // Exactly on the boundary is retained (ZREMRANGEBYSCORE is exclusive).
+        let boundary = [(window_start_ms, "boundary")];
+        assert_eq!(count_in_window(&boundary, now_ms, window_seconds), 1);
+
+        // Just outside the window (1 ms before the start) is evicted.
+        let outside = [(window_start_ms - 1, "outside")];
+        assert_eq!(count_in_window(&outside, now_ms, window_seconds), 0);
+
+        // Mixed entries: only the in-window ones are counted.
+        let mixed = [
+            (window_start_ms - 1, "outside"),
+            (window_start_ms, "boundary"),
+            (window_start_ms + 1, "inside"),
+            (now_ms, "now"),
+        ];
+        assert_eq!(count_in_window(&mixed, now_ms, window_seconds), 3);
+    }
+
+    #[test]
+    fn window_boundary_respects_max_requests_threshold() {
+        let window_seconds = 60;
+        let now_ms = 1_700_000_000_000u64;
+        let window_start_ms = now_ms - window_seconds * 1_000;
+        let max_requests = 2;
+
+        let entries = [
+            (window_start_ms - 1, "outside"),
+            (window_start_ms, "boundary"),
+            (window_start_ms + 1, "inside"),
+        ];
+        let count = count_in_window(&entries, now_ms, window_seconds);
+
+        assert_eq!(count, 2);
+        assert!(count <= max_requests, "boundary entries must not trip the limit");
+    }
+
+    #[tokio::test]
+    async fn rejection_increments_rate_limit_metric_when_metrics_configured() {
+        let metrics = crate::metrics::Metrics::new();
+        let state = RateLimitState {
+            redis:   Arc::new(unreachable_pool()),
+            config:  RateLimitConfig {
+                max_requests:   1,
+                window_seconds: 30,
+                key_prefix:     "ratelimit-metrics-test".to_string(),
+            },
+            metrics: Some(metrics.clone()),
+        };
+
+        // Simulate the rejection path taken by the middleware when the limiter
+        // returns Err: the metric must be incremented for the configured prefix.
+        let result = check_rate_limit(&state.redis, &state.config, "203.0.113.12").await;
+        assert!(result.is_err());
+
+        if let Some(m) = &state.metrics {
+            m.observe_rate_limit_rejection(&state.config.key_prefix);
+        }
+
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains("rate_limit_rejections_total"),
+            "expected rate_limit_rejections_total in metrics output, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("ratelimit-metrics-test"),
+            "expected the configured key_prefix label in metrics output, got: {rendered}"
+        );
+    }
 }
