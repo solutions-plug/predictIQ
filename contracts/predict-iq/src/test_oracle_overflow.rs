@@ -235,3 +235,84 @@ fn test_is_stale_boundary_exact_age_not_stale() {
     // current=1000, result=0, max_age=1000 → age=1000, not > 1000 → fresh
     assert!(!is_stale(1000, 0, 1000));
 }
+
+// ── price / exponent boundary tests (issue #2058) ────────────────────────────
+
+/// 20. Maximum representable price: abs conversion and validation must not
+///     overflow, and the confidence threshold must be clamped (saturating)
+///     rather than wrapping.
+#[test]
+fn test_max_price_abs_and_confidence_clamped() {
+    use crate::errors::ErrorCode;
+
+    assert_eq!(abs_price_to_u64(i64::MAX), i64::MAX as u64);
+
+    let env = Env::default();
+    // 100% confidence allowed → max_conf = i64::MAX (no overflow).
+    let config = oracle_config(&env, 10_000);
+    let p = PythPrice { price: i64::MAX, conf: 0, expo: 0, publish_time: 0 };
+    assert_eq!(validate_price(&env, &p, &config), Ok(()));
+
+    // conf above the clamped threshold must be rejected, not wrapped.
+    let p_high_conf = PythPrice { price: i64::MAX, conf: u64::MAX, expo: 0, publish_time: 0 };
+    assert_eq!(
+        validate_price(&env, &p_high_conf, &config),
+        Err(ErrorCode::ConfidenceTooLow)
+    );
+}
+
+/// 21. Zero price: abs conversion is zero and any non-zero confidence is
+///     rejected (threshold clamps to 0).
+#[test]
+fn test_zero_price_abs_and_validation() {
+    use crate::errors::ErrorCode;
+
+    assert_eq!(abs_price_to_u64(0), 0);
+
+    let env = Env::default();
+    let config = oracle_config(&env, 10_000);
+    let p = price_with(0);
+    assert_eq!(validate_price(&env, &p, &config), Ok(()));
+
+    let p_conf = PythPrice { price: 0, conf: 1, expo: 0, publish_time: 0 };
+    assert_eq!(
+        validate_price(&env, &p_conf, &config),
+        Err(ErrorCode::ConfidenceTooLow)
+    );
+}
+
+/// 22. Negative price: abs conversion yields the positive magnitude and
+///     validation uses that magnitude for the confidence threshold.
+#[test]
+fn test_negative_price_abs_and_validation() {
+    use crate::errors::ErrorCode;
+
+    assert_eq!(abs_price_to_u64(-1_000), 1_000);
+
+    let env = Env::default();
+    // 100% confidence allowed → max_conf = 1_000.
+    let config = oracle_config(&env, 10_000);
+    let p = PythPrice { price: -1_000, conf: 1_000, expo: 0, publish_time: 0 };
+    assert_eq!(validate_price(&env, &p, &config), Ok(()));
+
+    let p_too_wide = PythPrice { price: -1_000, conf: 1_001, expo: 0, publish_time: 0 };
+    assert_eq!(
+        validate_price(&env, &p_too_wide, &config),
+        Err(ErrorCode::ConfidenceTooLow)
+    );
+}
+
+/// 23. Zero exponent: normalisation is the identity and validation accepts it.
+#[test]
+fn test_zero_exponent_normalization_and_validation() {
+    use crate::modules::oracles::normalize_price_checked;
+
+    assert_eq!(normalize_price_checked(1_000, 0), Ok(1_000i128));
+    assert_eq!(normalize_price_checked(-1_000, 0), Ok(-1_000i128));
+    assert_eq!(normalize_price_checked(0, 0), Ok(0i128));
+
+    let env = Env::default();
+    let config = oracle_config(&env, 10_000);
+    let p = PythPrice { price: 1_000, conf: 0, expo: 0, publish_time: 0 };
+    assert_eq!(validate_price(&env, &p, &config), Ok(()));
+}
