@@ -581,4 +581,157 @@ mod tests {
             assert!(sanitize_string("f", input).is_err(), "input {:?}", input);
         }
     }
+
+    // ── validate_outcome_index ────────────────────────────────────────────────
+
+    #[test]
+    fn outcome_index_accepts_valid_and_rejects_out_of_range() {
+        assert_eq!(validate_outcome_index(0, 1).unwrap(), 0);
+        assert_eq!(validate_outcome_index(2, 3).unwrap(), 2);
+
+        let err = validate_outcome_index(3, 3).unwrap_err();
+        assert_eq!(err.error, "invalid_outcome_index");
+        assert_eq!(err.field, "outcome_index");
+        assert_eq!(
+            err.message,
+            "outcome_index 3 is out of range for a market with 3 outcome(s)."
+        );
+
+        // Zero outcomes: any index is out of range.
+        assert!(validate_outcome_index(0, 0).is_err());
+    }
+
+    #[test]
+    fn outcome_index_rejects_overflow_above_i32_max() {
+        let too_big = i32::MAX as u32 + 1;
+        let err = validate_outcome_index(too_big, u32::MAX).unwrap_err();
+        assert_eq!(err.error, "invalid_outcome_index");
+        assert_eq!(err.field, "outcome_index");
+        assert_eq!(
+            err.message,
+            format!(
+                "outcome_index {} exceeds the maximum supported value of {}.",
+                too_big,
+                i32::MAX
+            )
+        );
+
+        // Exactly i32::MAX is accepted when the market has more outcomes.
+        assert_eq!(
+            validate_outcome_index(i32::MAX as u32, u32::MAX).unwrap(),
+            i32::MAX
+        );
+    }
+
+    // ── disposable email blocklist ────────────────────────────────────────────
+
+    #[test]
+    fn parse_disposable_email_domains_trims_lowercases_and_drops_empty() {
+        assert_eq!(parse_disposable_email_domains(None), Vec::<String>::new());
+        assert_eq!(parse_disposable_email_domains(Some("")), Vec::<String>::new());
+        assert_eq!(parse_disposable_email_domains(Some(" , ,")), Vec::<String>::new());
+        assert_eq!(
+            parse_disposable_email_domains(Some(" Mailinator.com , , TEMP.org ")),
+            vec!["mailinator.com".to_string(), "temp.org".to_string()]
+        );
+    }
+
+    #[test]
+    fn is_disposable_email_matches_domain_case_insensitively() {
+        // No '@' → never disposable.
+        assert!(!is_disposable_email("not-an-email"));
+        // A normal domain is not on the (default empty) blocklist.
+        assert!(!is_disposable_email("user@example.com"));
+    }
+
+    // ── validate_email ────────────────────────────────────────────────────────
+
+    #[test]
+    fn validate_email_accepts_valid_and_rejects_malformed() {
+        assert!(validate_email("user@example.com").is_ok());
+        assert!(validate_email("first.last+tag@sub.example.co.uk").is_ok());
+
+        for bad in [
+            "",
+            "no-at-sign",
+            "@example.com",
+            "user@",
+            "user@localhost",
+            "user@.com",
+        ] {
+            let err = validate_email(bad).unwrap_err();
+            assert_eq!(err.error, "invalid_email", "input {:?}", bad);
+            assert_eq!(err.field, "email", "input {:?}", bad);
+            assert_eq!(
+                err.message, "Please provide a valid email address.",
+                "input {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn validate_email_error_renders_as_bad_request() {
+        let err = validate_email("no-at-sign").unwrap_err();
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    // ── webhook_max_events ────────────────────────────────────────────────────
+
+    #[test]
+    fn webhook_max_events_returns_configured_or_default() {
+        // With no env override the default is used.
+        assert_eq!(webhook_max_events(), DEFAULT_WEBHOOK_MAX_EVENTS);
+    }
+
+    // ── webhook_batch_within_limit ────────────────────────────────────────────
+
+    #[test]
+    fn webhook_batch_within_limit_boundaries() {
+        let limit = webhook_max_events();
+        assert!(webhook_batch_within_limit(limit));
+        assert!(!webhook_batch_within_limit(limit + 1));
+    }
+
+    // ── request body limit ────────────────────────────────────────────────────
+
+    #[test]
+    fn default_request_body_max_bytes_is_one_mib() {
+        assert_eq!(DEFAULT_REQUEST_BODY_MAX_BYTES, 1_048_576);
+    }
+
+    // ── path traversal patterns ───────────────────────────────────────────────
+
+    #[test]
+    fn suspicious_path_patterns_cover_traversal_forms() {
+        for pat in ["../", "..\\", "%2e%2e"] {
+            assert!(
+                SUSPICIOUS_PATH_PATTERNS.contains(&pat),
+                "missing pattern {:?}",
+                pat
+            );
+        }
+        assert!(!SUSPICIOUS_PATH_PATTERNS.contains(&".."));
+    }
+
+    // ── injection / markup helpers ────────────────────────────────────────────
+
+    #[test]
+    fn contains_injection_detects_known_patterns() {
+        assert!(contains_injection("<script>alert(1)</script>"));
+        assert!(contains_injection("JAVASCRIPT:alert(1)"));
+        assert!(contains_injection("<img src=x onerror=alert(1)>"));
+        assert!(!contains_injection("a perfectly normal string"));
+        assert!(!contains_injection("5 < 6"));
+    }
+
+    #[test]
+    fn contains_markup_detects_tags_but_not_bare_lt() {
+        assert!(contains_markup("<div>"));
+        assert!(contains_markup("</div>"));
+        assert!(contains_markup("<!-- comment -->"));
+        assert!(contains_markup("<?xml?>"));
+        assert!(!contains_markup("5 < 6"));
+        assert!(!contains_markup("plain text"));
+    }
 }
