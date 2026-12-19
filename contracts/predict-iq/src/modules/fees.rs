@@ -646,3 +646,183 @@ mod withdrawal_tests {
         assert!(contract_balance >= outstanding);
     }
 }
+
+#[cfg(test)]
+mod fee_rounding_and_cap_tests {
+    use super::{
+        calculate_fee, calculate_tiered_fee_with_base, validate_base_fee, BPS_DENOMINATOR,
+    };
+    use crate::errors::ErrorCode;
+    use crate::types::MarketTier;
+    use crate::{PredictIQ, PredictIQClient};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Address, Env};
+
+    fn setup() -> (Env, PredictIQClient<'static>, Address) {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(PredictIQ, ());
+        let client = PredictIQClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+        client.initialize(&admin, &100);
+        (env, client, admin)
+    }
+
+    #[test]
+    fn calculate_fee_truncates_non_evenly_divisible_amounts() {
+        let (env, client, _admin) = setup();
+        client.set_base_fee(&250); // 2.5%
+
+        env.as_contract(&client.address, || {
+            // 1 * 250 / 10_000 = 0.025 -> truncates to 0
+            assert_eq!(calculate_fee(&env, 1), Ok(0));
+            // 39 * 250 / 10_000 = 0.975 -> truncates to 0
+            assert_eq!(calculate_fee(&env, 39), Ok(0));
+            // 40 * 250 / 10_000 = 1 exactly
+            assert_eq!(calculate_fee(&env, 40), Ok(1));
+            // 41 * 250 / 10_000 = 1.025 -> truncates to 1
+            assert_eq!(calculate_fee(&env, 41), Ok(1));
+            // 999 * 250 / 10_000 = 24.975 -> truncates to 24
+            assert_eq!(calculate_fee(&env, 999), Ok(24));
+            // 1_001 * 250 / 10_000 = 25.025 -> truncates to 25
+            assert_eq!(calculate_fee(&env, 1_001), Ok(25));
+        });
+    }
+
+    #[test]
+    fn calculate_fee_never_rounds_up() {
+        let (env, client, _admin) = setup();
+        client.set_base_fee(&333); // 3.33%
+
+        env.as_contract(&client.address, || {
+            for amount in [1i128, 7, 13, 99, 101, 3_001, 12_345] {
+                let fee = calculate_fee(&env, amount).unwrap();
+                let exact_numerator = amount * 333;
+                assert_eq!(fee, exact_numerator / BPS_DENOMINATOR);
+                assert!(fee * BPS_DENOMINATOR <= exact_numerator);
+            }
+        });
+    }
+
+    #[test]
+    fn calculate_fee_at_cap_charges_full_amount() {
+        let (env, client, _admin) = setup();
+        client.set_base_fee(&BPS_DENOMINATOR); // 100% cap
+
+        env.as_contract(&client.address, || {
+            assert_eq!(calculate_fee(&env, 0), Ok(0));
+            assert_eq!(calculate_fee(&env, 1), Ok(1));
+            assert_eq!(calculate_fee(&env, 12_345), Ok(12_345));
+        });
+    }
+
+    #[test]
+    fn calculate_fee_with_zero_base_fee_is_always_zero() {
+        let (env, client, _admin) = setup();
+        client.set_base_fee(&0);
+
+        env.as_contract(&client.address, || {
+            assert_eq!(calculate_fee(&env, 0), Ok(0));
+            assert_eq!(calculate_fee(&env, 1), Ok(0));
+            assert_eq!(calculate_fee(&env, 1_000_000), Ok(0));
+        });
+    }
+
+    #[test]
+    fn calculate_fee_overflow_is_reported() {
+        let (env, client, _admin) = setup();
+        client.set_base_fee(&BPS_DENOMINATOR);
+
+        env.as_contract(&client.address, || {
+            assert_eq!(calculate_fee(&env, i128::MAX), Err(ErrorCode::Overflow));
+        });
+    }
+
+    #[test]
+    fn base_fee_cap_boundaries_are_enforced() {
+        let (env, client, _admin) = setup();
+
+        // Just above the cap is rejected and leaves the stored fee untouched.
+        assert_eq!(
+            client.try_set_base_fee(&(BPS_DENOMINATOR + 1)),
+            Err(Ok(ErrorCode::FeeTooHigh))
+        );
+        assert_eq!(client.get_base_fee(), 100);
+
+        // Exactly at the cap is accepted.
+        client.set_base_fee(&BPS_DENOMINATOR);
+        assert_eq!(client.get_base_fee(), BPS_DENOMINATOR);
+
+        // Zero is accepted.
+        client.set_base_fee(&0);
+        assert_eq!(client.get_base_fee(), 0);
+
+        // Negative values are rejected.
+        assert_eq!(client.try_set_base_fee(&-1), Err(Ok(ErrorCode::FeeTooHigh)));
+        assert_eq!(client.get_base_fee(), 0);
+        let _ = env;
+    }
+
+    #[test]
+    fn validate_base_fee_accepts_only_capped_range() {
+        assert_eq!(validate_base_fee(0), Ok(()));
+        assert_eq!(validate_base_fee(BPS_DENOMINATOR), Ok(()));
+        assert_eq!(validate_base_fee(BPS_DENOMINATOR + 1), Err(ErrorCode::FeeTooHigh));
+        assert_eq!(validate_base_fee(-1), Err(ErrorCode::FeeTooHigh));
+    }
+
+    #[test]
+    fn tiered_fee_truncates_non_evenly_divisible_amounts() {
+        // 1 bps base fee, Pro tier (7_500 bps multiplier):
+        // 1 * 1 * 7_500 / 100_000_000 = 0.000075 -> 0
+        assert_eq!(
+            calculate_tiered_fee_with_base(1, 1, &MarketTier::Pro).unwrap(),
+            0
+        );
+        // 13_333 * 1 * 7_500 / 100_000_000 = 0.999975 -> 0
+        assert_eq!(
+            calculate_tiered_fee_with_base(13_333, 1, &MarketTier::Pro).unwrap(),
+            0
+        );
+        // 13_334 * 1 * 7_500 / 100_000_000 = 1.00005 -> 1
+        assert_eq!(
+            calculate_tiered_fee_with_base(13_334, 1, &MarketTier::Pro).unwrap(),
+            1
+        );
+        // Institutional (5_000 bps): 19_999 -> 0.99995 -> 0, 20_000 -> 1
+        assert_eq!(
+            calculate_tiered_fee_with_base(19_999, 1, &MarketTier::Institutional).unwrap(),
+            0
+        );
+        assert_eq!(
+            calculate_tiered_fee_with_base(20_000, 1, &MarketTier::Institutional).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn tiered_fee_at_cap_and_zero_configurations() {
+        // 100% base fee: Basic charges the full amount, Pro 75%, Institutional 50%.
+        assert_eq!(
+            calculate_tiered_fee_with_base(7, BPS_DENOMINATOR, &MarketTier::Basic).unwrap(),
+            7
+        );
+        assert_eq!(
+            calculate_tiered_fee_with_base(7, BPS_DENOMINATOR, &MarketTier::Pro).unwrap(),
+            5
+        );
+        assert_eq!(
+            calculate_tiered_fee_with_base(7, BPS_DENOMINATOR, &MarketTier::Institutional).unwrap(),
+            3
+        );
+
+        // Zero base fee yields zero for every tier.
+        for tier in [
+            MarketTier::Basic,
+            MarketTier::Pro,
+            MarketTier::Institutional,
+        ] {
+            assert_eq!(calculate_tiered_fee_with_base(1_000_000, 0, &tier).unwrap(), 0);
+        }
+    }
+}
