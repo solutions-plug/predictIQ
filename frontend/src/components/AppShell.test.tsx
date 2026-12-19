@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AppShell from './AppShell';
+import Skeleton from './Skeleton';
 
 vi.mock('next/navigation', () => ({
   usePathname: () => '/',
@@ -65,5 +66,38 @@ describe('AppShell admin nav link', () => {
       expect(screen.queryByRole('link', { name: /admin/i })).not.toBeInTheDocument();
     });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('Skeleton accessibility', () => {
+  it('announces the default loading label exactly once', () => {
+    render(<Skeleton />);
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+
+    const matches = screen.getAllByText('Loading content');
+    expect(matches).toHaveLength(1);
+
+    // Only one element in the tree should expose the label to assistive tech.
+    const labelled = [status, ...Array.from(status.querySelectorAll('*'))].filter(
+      (el) => el.getAttribute('aria-label') === 'Loading content' || el.textContent === 'Loading content',
+    );
+    expect(labelled).toHaveLength(1);
+  });
+
+  it('announces a custom aria-label exactly once', () => {
+    render(<Skeleton aria-label="Loading dashboard" />);
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+
+    const matches = screen.getAllByText('Loading dashboard');
+    expect(matches).toHaveLength(1);
+
+    const labelled = [status, ...Array.from(status.querySelectorAll('*'))].filter(
+      (el) => el.getAttribute('aria-label') === 'Loading dashboard' || el.textContent === 'Loading dashboard',
+    );
+    expect(labelled).toHaveLength(1);
   });
 });
