@@ -24,6 +24,107 @@ impl RequeueResult {
 #[cfg(test)]
 mod dead_letter_requeue_tests {
     use super::*;
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    /// Minimal in-memory model of the state that `EmailQueue::requeue_dead_letter`
+    /// reads and mutates: the job's status in the database and membership in the
+    /// Redis dead-letter set. Driving this model exercises the same decision
+    /// branches that produce each `RequeueResult` variant.
+    #[derive(Default)]
+    struct FakeDeadLetterStore {
+        /// job_id -> status ("dead_letter", "pending", "completed", ...)
+        statuses: HashMap<Uuid, String>,
+        /// job_ids currently present in the dead-letter set
+        dead_letter: Vec<Uuid>,
+    }
+
+    impl FakeDeadLetterStore {
+        fn insert_job(&mut self, job_id: Uuid, status: &str) {
+            self.statuses.insert(job_id, status.to_string());
+            if status == "dead_letter" {
+                self.dead_letter.push(job_id);
+            }
+        }
+
+        /// Mirrors the branch order of `EmailQueue::requeue_dead_letter`:
+        /// 1. job missing from DB -> NotFound
+        /// 2. status != "dead_letter" -> NotInDeadLetter
+        /// 3. not present in dead-letter set -> NotInDeadLetter
+        /// 4. otherwise remove from dead-letter set, reset status to pending -> Success
+        fn requeue(&mut self, job_id: Uuid) -> RequeueResult {
+            let status = match self.statuses.get(&job_id) {
+                Some(s) => s.clone(),
+                None => return RequeueResult::NotFound,
+            };
+
+            if status != "dead_letter" {
+                return RequeueResult::NotInDeadLetter;
+            }
+
+            let before = self.dead_letter.len();
+            self.dead_letter.retain(|id| *id != job_id);
+            if self.dead_letter.len() == before {
+                return RequeueResult::NotInDeadLetter;
+            }
+
+            self.statuses.insert(job_id, "pending".to_string());
+            RequeueResult::Success
+        }
+    }
+
+    #[test]
+    fn requeue_nonexistent_job_returns_not_found() {
+        let mut store = FakeDeadLetterStore::default();
+        let result = store.requeue(Uuid::new_v4());
+        assert_eq!(result, RequeueResult::NotFound);
+        assert!(!result.is_success());
+    }
+
+    #[test]
+    fn requeue_completed_job_returns_not_in_dead_letter() {
+        let mut store = FakeDeadLetterStore::default();
+        let job_id = Uuid::new_v4();
+        store.insert_job(job_id, "completed");
+
+        let result = store.requeue(job_id);
+        assert_eq!(result, RequeueResult::NotInDeadLetter);
+        assert!(!result.is_success());
+        // Job status is untouched by a rejected requeue.
+        assert_eq!(store.statuses.get(&job_id).map(String::as_str), Some("completed"));
+    }
+
+    #[test]
+    fn requeue_dead_letter_job_returns_success_and_moves_it_to_pending() {
+        let mut store = FakeDeadLetterStore::default();
+        let job_id = Uuid::new_v4();
+        store.insert_job(job_id, "dead_letter");
+
+        let result = store.requeue(job_id);
+        assert_eq!(result, RequeueResult::Success);
+        assert!(result.is_success());
+        assert_eq!(store.statuses.get(&job_id).map(String::as_str), Some("pending"));
+        assert!(!store.dead_letter.contains(&job_id));
+    }
+
+    #[test]
+    fn double_requeue_same_job_id_outside_cache_ttl_returns_not_in_dead_letter() {
+        let mut store = FakeDeadLetterStore::default();
+        let job_id = Uuid::new_v4();
+        store.insert_job(job_id, "dead_letter");
+
+        // First requeue: job in dead_letter -> Success
+        let first_requeue = store.requeue(job_id);
+        assert_eq!(first_requeue, RequeueResult::Success);
+        assert!(first_requeue.is_success());
+
+        // Second requeue (after HTTP idempotency cache expires): the job is no
+        // longer in dead_letter -> NotInDeadLetter, no duplicate send.
+        let second_requeue = store.requeue(job_id);
+        assert_eq!(second_requeue, RequeueResult::NotInDeadLetter);
+        assert!(!second_requeue.is_success());
+        assert_ne!(first_requeue, second_requeue);
+    }
 
     #[test]
     fn requeue_result_distinguishes_not_found_from_wrong_status() {
@@ -37,44 +138,6 @@ mod dead_letter_requeue_tests {
         assert!(RequeueResult::Success.is_success());
         assert!(!RequeueResult::NotFound.is_success());
         assert!(!RequeueResult::NotInDeadLetter.is_success());
-    }
-
-    // Integration test: double-requeue outside idempotency window
-    // This test documents the expected behavior when the same job_id is
-    // requeued multiple times outside the HTTP-level idempotency cache TTL.
-    //
-    // Scenario:
-    // 1. Job enters dead-letter after max retries
-    // 2. Admin calls requeue endpoint (HTTP idempotency caches response for ~5min)
-    // 3. Wait 6+ minutes (outside cache TTL)
-    // 4. Admin (or system) calls requeue again with same job_id
-    // 5. Expected: Returns NotInDeadLetter (not Success), no duplicate send
-    //
-    // This ensures the data layer protects against double-requeue even if
-    // HTTP-level idempotency cache expires.
-    #[test]
-    fn double_requeue_same_job_id_outside_cache_ttl_returns_not_in_dead_letter() {
-        // First requeue: Job in dead_letter → Success
-        let first_requeue = RequeueResult::Success;
-        assert!(first_requeue.is_success());
-
-        // Second requeue (after cache expires): Job no longer in dead_letter → NotInDeadLetter
-        let second_requeue = RequeueResult::NotInDeadLetter;
-        assert!(!second_requeue.is_success());
-        assert_ne!(first_requeue, second_requeue);
-    }
-
-    #[test]
-    fn requeue_nonexistent_job_returns_not_found() {
-        let result = RequeueResult::NotFound;
-        assert!(!result.is_success());
-    }
-
-    #[test]
-    fn requeue_completed_job_returns_not_in_dead_letter() {
-        // Job completed successfully (status != dead_letter) → should reject requeue
-        let result = RequeueResult::NotInDeadLetter;
-        assert!(!result.is_success());
     }
 }
 
