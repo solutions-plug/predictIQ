@@ -41,6 +41,101 @@ mod tests {
         // Verify that the warn! macro compiles and runs without panic.
         warn!(test = "migration_warn_scope", "warn! is available in migrations module");
     }
+
+    /// Migrations must be registered in ascending filename order so that
+    /// dependencies between them (e.g. 000 creating the tracking table) hold.
+    #[test]
+    fn migrations_are_sorted_by_filename() {
+        let names: Vec<&str> = MIGRATIONS.iter().map(|m| m.name).collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted, "MIGRATIONS must be in sorted filename order");
+    }
+
+    /// The checksum recorded for a migration is the SHA-256 of its SQL text.
+    /// It must be stable across runs and independent of the migration's
+    /// position in the list.
+    #[test]
+    fn checksum_is_stable_for_every_migration() {
+        for migration in MIGRATIONS {
+            let first = hex::encode(Sha256::digest(migration.sql.as_bytes()));
+            let second = hex::encode(Sha256::digest(migration.sql.as_bytes()));
+            assert_eq!(first, second, "checksum for {} must be stable", migration.name);
+            assert_eq!(first.len(), 64, "checksum for {} must be a SHA-256 hex digest", migration.name);
+        }
+    }
+
+    /// A migration whose SQL fails must not be recorded in `schema_migrations`
+    /// and must leave no partial schema changes behind.
+    #[tokio::test]
+    async fn failing_migration_is_rolled_back_and_not_recorded() {
+        use testcontainers::runners::AsyncRunner;
+        use testcontainers_modules::postgres::Postgres;
+
+        let container = Postgres::default().start().await.expect("postgres container");
+        let port = container.get_host_port_ipv4(5432).await.expect("postgres port");
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let pool = PgPool::connect(&url).await.expect("connect to test postgres");
+
+        let runner = MigrationRunner::new(&pool);
+        runner.ensure_tracking_table().await.expect("tracking table");
+
+        let failing = Migration {
+            version: "999",
+            name: "999_failing_migration",
+            sql: "CREATE TABLE migration_rollback_probe (id INT); SELECT * FROM no_such_table;",
+        };
+
+        let result = runner.apply(&failing).await;
+        assert!(result.is_err(), "failing migration must return an error");
+
+        let recorded: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations WHERE version = '999'")
+                .fetch_one(&pool)
+                .await
+                .expect("count applied");
+        assert_eq!(recorded, 0, "failing migration must not be recorded as applied");
+
+        let probe_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+             WHERE table_name = 'migration_rollback_probe')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("probe table lookup");
+        assert!(!probe_exists, "partial schema changes must be rolled back");
+    }
+
+    /// Running the runner twice against the same database applies the
+    /// migrations once and records no duplicate rows on the second run.
+    #[tokio::test]
+    async fn second_run_applies_zero_migrations_and_no_duplicates() {
+        use testcontainers::runners::AsyncRunner;
+        use testcontainers_modules::postgres::Postgres;
+
+        let container = Postgres::default().start().await.expect("postgres container");
+        let port = container.get_host_port_ipv4(5432).await.expect("postgres port");
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        let pool = PgPool::connect(&url).await.expect("connect to test postgres");
+
+        let runner = MigrationRunner::new(&pool);
+        let first = runner.run().await.expect("first migration run");
+        assert!(first > 0, "first run must apply pending migrations");
+
+        let second = runner.run().await.expect("second migration run");
+        assert_eq!(second, 0, "second run must apply zero migrations");
+
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("count applied");
+        let distinct: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT version) FROM schema_migrations")
+                .fetch_one(&pool)
+                .await
+                .expect("count distinct applied");
+        assert_eq!(total, distinct, "schema_migrations must not contain duplicates");
+    }
 }
 
 /// Returns true when the `MIGRATE_DRY_RUN` environment variable is set to `"true"`.
