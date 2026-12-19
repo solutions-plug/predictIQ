@@ -32,12 +32,45 @@
 //! - Event emission consistency across multiple emissions
 
 use super::events::*;
-use soroban_sdk::{Env, Address, String, symbol_short};
+use soroban_sdk::{symbol_short, Address, Env, IntoVal, Symbol, Val, Vec};
 
 /// Helper to create deterministic test addresses
 fn create_test_address(e: &Env, seed: u32) -> Address {
     // Create a predictable address based on seed for reproducibility
     Address::generate(e)
+}
+
+/// Assert that the most recently emitted event has the expected topic symbols,
+/// market_id, triggering address, and data payload.
+///
+/// Topic layout (see `events.rs`):
+///   Topic 0: event name (Symbol)
+///   Topic 1: market_id (u64)
+///   Topic 2: triggering address (Address)
+fn assert_last_event(
+    e: &Env,
+    expected_name: Symbol,
+    expected_market_id: u64,
+    expected_actor: Address,
+    expected_data: Val,
+) {
+    let events = e.events().all();
+    assert!(!events.is_empty(), "expected at least one emitted event");
+
+    let (_, topics, data) = events.last().expect("event list must not be empty");
+
+    let expected_topics: Vec<Val> = (
+        expected_name,
+        expected_market_id,
+        expected_actor,
+    )
+        .into_val(e);
+
+    assert_eq!(
+        topics, expected_topics,
+        "event topics mismatch (name/market_id/actor)"
+    );
+    assert_eq!(data, expected_data, "event data payload mismatch");
 }
 
 /// Test emitting OracleResultSet event and verifying all fields
@@ -51,9 +84,13 @@ fn test_emit_oracle_result_set_event_payload() {
     // Emit event
     emit_oracle_result_set(&e, market_id, 0u32, oracle_address.clone(), outcome);
 
-    // Event should be queryable by indexers via Soroban SDK
-    // Verification: Event was emitted (Soroban runtime would validate this)
-    // In Soroban test environment, events are collected and can be inspected
+    assert_last_event(
+        &e,
+        symbol_short!("oracle_ok"),
+        market_id,
+        oracle_address,
+        (EVENT_VERSION, 0u32, outcome).into_val(&e),
+    );
 }
 
 /// Test OracleResultSet event with different outcome values (0 and 1 for binary markets)
@@ -71,7 +108,13 @@ fn test_emit_oracle_result_set_multiple_outcomes() {
 
     for (outcome, desc) in test_cases {
         emit_oracle_result_set(&e, market_id, 0u32, oracle_address.clone(), outcome);
-        // Event emitted with correct outcome value
+        assert_last_event(
+            &e,
+            symbol_short!("oracle_ok"),
+            market_id,
+            oracle_address.clone(),
+            (EVENT_VERSION, 0u32, outcome).into_val(&e),
+        );
     }
 }
 
@@ -91,7 +134,13 @@ fn test_emit_oracle_result_set_large_market_ids() {
 
     for (market_id, desc) in test_cases {
         emit_oracle_result_set(&e, market_id, 0u32, oracle_address.clone(), outcome);
-        // Event emitted with correct market_id
+        assert_last_event(
+            &e,
+            symbol_short!("oracle_ok"),
+            market_id,
+            oracle_address.clone(),
+            (EVENT_VERSION, 0u32, outcome).into_val(&e),
+        );
     }
 }
 
