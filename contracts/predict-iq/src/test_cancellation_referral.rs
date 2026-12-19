@@ -434,3 +434,103 @@ fn test_referral_reward_rounding_no_drift_on_reversal() {
     let refund = ctx.client.withdraw_refund(&bettor, &market_id);
     assert_eq!(refund, bet_amount, "bettor must receive full gross refund");
 }
+
+/// 10. Issue #2052: a bet placed with NO referrer must leave no phantom
+///     referral balance, and cancellation must not create one.
+#[test]
+fn test_no_referrer_leaves_no_phantom_referral_balance() {
+    let ctx = TestCtx::new();
+    let market_id = ctx.create_market();
+
+    let bettor = ctx.mint_and_bet(market_id, 0, 10_000, None);
+
+    // No referrer was supplied, so no referral balance may exist anywhere.
+    assert_eq!(
+        ctx.referrer_balance(&bettor),
+        0,
+        "bettor must not be credited as their own referrer"
+    );
+
+    ctx.client.cancel_market_admin(&market_id);
+
+    // Cancellation must not conjure a referral balance for the bettor.
+    assert_eq!(
+        ctx.referrer_balance(&bettor),
+        0,
+        "cancellation must not create a phantom referral balance"
+    );
+
+    // The bettor is still made whole.
+    let refund = ctx.client.withdraw_refund(&bettor, &market_id);
+    assert_eq!(refund, 10_000, "bettor must receive full gross refund");
+}
+
+/// 11. Issue #2052: a referral payout cannot be claimed twice.
+///
+/// After cancellation the reward is reversed, so the first claim fails with
+/// InsufficientBalance and a second attempt must fail identically — no
+/// double payout and no balance resurrection.
+#[test]
+fn test_referral_payout_cannot_be_claimed_twice_after_cancellation() {
+    let ctx = TestCtx::new();
+    let market_id = ctx.create_market();
+
+    let referrer = Address::generate(&ctx.env);
+    ctx.mint_and_bet(market_id, 0, 10_000, Some(&referrer));
+
+    ctx.client.cancel_market_admin(&market_id);
+
+    let first = ctx.client.try_claim_referral_rewards(&referrer, &ctx.token);
+    assert_eq!(
+        first,
+        Err(Ok(crate::errors::ErrorCode::InsufficientBalance)),
+        "first claim after cancellation must fail"
+    );
+
+    let second = ctx.client.try_claim_referral_rewards(&referrer, &ctx.token);
+    assert_eq!(
+        second,
+        Err(Ok(crate::errors::ErrorCode::InsufficientBalance)),
+        "second claim after cancellation must also fail (no double payout)"
+    );
+
+    assert_eq!(
+        ctx.referrer_balance(&referrer),
+        0,
+        "referrer balance must remain zero after repeated claim attempts"
+    );
+}
+
+/// 12. Issue #2052: payout amount at the referral rate boundary.
+///
+/// With a 1% base fee and a 10% referral share, a 1_000 stroop bet pays a
+/// 10 stroop fee and exactly 1 stroop of reward — the smallest non-zero
+/// payout. Cancellation must reverse exactly that boundary amount to zero.
+#[test]
+fn test_referral_payout_at_rate_boundary_reversed_on_cancellation() {
+    let ctx = TestCtx::new();
+    let market_id = ctx.create_market();
+
+    let referrer = Address::generate(&ctx.env);
+
+    // 1% of 1_000 = 10 stroop fee; 10% of 10 = exactly 1 stroop reward.
+    let bet_amount = 1_000i128;
+    let bettor = ctx.mint_and_bet(market_id, 0, bet_amount, Some(&referrer));
+
+    assert_eq!(
+        ctx.referrer_balance(&referrer),
+        1,
+        "boundary bet must credit exactly 1 stroop of referral reward"
+    );
+
+    ctx.client.cancel_market_admin(&market_id);
+
+    assert_eq!(
+        ctx.referrer_balance(&referrer),
+        0,
+        "boundary referral reward must be fully reversed on cancellation"
+    );
+
+    let refund = ctx.client.withdraw_refund(&bettor, &market_id);
+    assert_eq!(refund, bet_amount, "bettor must receive full gross refund");
+}
