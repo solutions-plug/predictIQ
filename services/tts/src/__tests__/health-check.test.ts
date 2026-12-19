@@ -105,6 +105,112 @@ describe("HealthChecker (contract: services/tts/HEALTH_CHECK.md)", () => {
   });
 });
 
+describe("HealthChecker.check() outcomes (mocked TTSService + fs/promises)", () => {
+  const config = { outputDir: "/tmp/tts-health-mock" } as any;
+
+  function serviceWithDepth(pending: number, processing: number) {
+    return {
+      listAllJobsUnscoped: jest.fn((status?: string) => {
+        if (status === "pending") return new Array(pending).fill({});
+        if (status === "processing") return new Array(processing).fill({});
+        return new Array(pending + processing).fill({});
+      }),
+      getCircuitBreakerStates: jest.fn(() => ({})),
+    } as any;
+  }
+
+  beforeEach(() => {
+    jest.spyOn(fs, "mkdir").mockResolvedValue(undefined as any);
+    jest.spyOn(fs, "writeFile").mockResolvedValue(undefined as any);
+    jest.spyOn(fs, "unlink").mockResolvedValue(undefined as any);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("healthy: all checks ok, expected check keys present", async () => {
+    const checker = new HealthChecker(config, serviceWithDepth(0, 0));
+    const result = await checker.check();
+
+    expect(result.status).toBe("healthy");
+    expect(result.message).toContain("All systems operational");
+    expect(Object.keys(result.checks)).toEqual(
+      expect.arrayContaining(["service", "outputDirectory", "jobStore", "jobQueueDepth"]),
+    );
+    expect(result.checks.service.status).toBe("ok");
+    expect(result.checks.outputDirectory.status).toBe("ok");
+    expect(result.checks.jobStore.status).toBe("ok");
+    expect(result.checks.jobQueueDepth?.status).toBe("ok");
+  });
+
+  it("degraded: queue depth at 80% of MAX_QUEUE_DEPTH warns", async () => {
+    const warnDepth = Math.ceil(MAX_QUEUE_DEPTH * 0.8);
+    const checker = new HealthChecker(config, serviceWithDepth(warnDepth, 0));
+    const result = await checker.check();
+
+    expect(result.status).toBe("degraded");
+    expect(result.checks.jobQueueDepth?.status).toBe("warning");
+    expect(result.message).toContain("Service is degraded");
+  });
+
+  it("unhealthy: queue depth at MAX_QUEUE_DEPTH errors", async () => {
+    const checker = new HealthChecker(config, serviceWithDepth(MAX_QUEUE_DEPTH, 0));
+    const result = await checker.check();
+
+    expect(result.status).toBe("unhealthy");
+    expect(result.checks.jobQueueDepth?.status).toBe("error");
+    expect(result.checks.jobQueueDepth?.message).toContain(
+      `${MAX_QUEUE_DEPTH}/${MAX_QUEUE_DEPTH}`,
+    );
+  });
+
+  it("unhealthy: queue depth above MAX_QUEUE_DEPTH errors", async () => {
+    const checker = new HealthChecker(
+      config,
+      serviceWithDepth(MAX_QUEUE_DEPTH, 10),
+    );
+    const result = await checker.check();
+
+    expect(result.status).toBe("unhealthy");
+    expect(result.checks.jobQueueDepth?.status).toBe("error");
+    expect(result.checks.jobQueueDepth?.message).toContain(
+      `${MAX_QUEUE_DEPTH + 10}/${MAX_QUEUE_DEPTH}`,
+    );
+  });
+
+  it("unhealthy: unwritable output directory errors", async () => {
+    jest.spyOn(fs, "writeFile").mockRejectedValue(new Error("EACCES"));
+    const checker = new HealthChecker(config, serviceWithDepth(0, 0));
+    const result = await checker.check();
+
+    expect(result.status).toBe("unhealthy");
+    expect(result.checks.outputDirectory.status).toBe("error");
+  });
+
+  it("unhealthy: job store failure errors", async () => {
+    const svc = {
+      listAllJobsUnscoped: jest.fn(() => {
+        throw new Error("store down");
+      }),
+      getCircuitBreakerStates: jest.fn(() => ({})),
+    } as any;
+    const checker = new HealthChecker(config, svc);
+    const result = await checker.check();
+
+    expect(result.status).toBe("unhealthy");
+    expect(result.checks.jobStore.status).toBe("error");
+  });
+
+  it("provider checks are skipped when no credentials are configured", async () => {
+    const checker = new HealthChecker(config, serviceWithDepth(0, 0));
+    const result = await checker.check();
+
+    expect(result.checks.elevenlabs).toBeUndefined();
+    expect(result.checks.google).toBeUndefined();
+  });
+});
+
 describe("HealthChecker dependency probes (mocked clients)", () => {
   let dir: string;
   let fetchSpy: jest.SpyInstance;

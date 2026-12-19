@@ -51,6 +51,20 @@ describe('i18n', () => {
       i18n.setLocale('es' as any);
       expect(i18n.getLocale()).toBe('en');
     });
+
+    it('should keep resolving English keys after an unknown locale is requested', () => {
+      i18n.setLocale('en');
+      expect(i18n.setLocale('xx' as any)).toBe(false);
+      expect(i18n.getLocale()).toBe('en');
+      expect(i18n.t('nav.markets')).toBe('Markets');
+    });
+
+    it('should not persist an unknown locale to localStorage', () => {
+      i18n.setLocale('en');
+      localStorage.clear();
+      expect(i18n.setLocale('zz' as any)).toBe(false);
+      expect(localStorage.getItem('locale')).toBeNull();
+    });
   });
 
   describe('t (translation)', () => {
@@ -79,6 +93,26 @@ describe('i18n', () => {
     it('should handle nested keys', () => {
       const result = i18n.t('features.decentralized.title');
       expect(result).toBe('Multi-outcome markets');
+    });
+
+    it('should resolve top-level nested nav keys', () => {
+      expect(i18n.t('nav.markets')).toBe('Markets');
+      expect(i18n.t('nav.features')).toBe('Features');
+    });
+
+    it('should resolve deeply nested keys', () => {
+      expect(i18n.t('features.secure.title')).toBe(
+        'Hybrid oracle + community resolution'
+      );
+    });
+
+    it('should fall back to the key for a partially missing nested path', () => {
+      expect(i18n.t('nav.doesNotExist')).toBe('nav.doesNotExist');
+      expect(i18n.t('nav.doesNotExist', 'fallback')).toBe('fallback');
+    });
+
+    it('should fall back to the key for a path traversing a string value', () => {
+      expect(i18n.t('hero.title.deeper')).toBe('hero.title.deeper');
     });
 
     it('should return default value when a key resolves to a nested object rather than a string', () => {
