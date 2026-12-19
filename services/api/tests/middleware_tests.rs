@@ -581,3 +581,126 @@ mod content_type_tests {
         }
     }
 }
+
+/// End-to-end HTTP tests for the correlation ID middleware
+/// (`services/api/src/correlation.rs`, issue #2020).
+///
+/// Covers:
+/// - Reuse of a valid inbound `X-Request-ID` (UUID v4)
+/// - Generation when the header is absent or malformed
+/// - Echo of the ID in the response header
+/// - Visibility of the ID to downstream handlers
+#[cfg(test)]
+mod correlation_id_tests {
+    use axum::{
+        body::Body,
+        http::{HeaderMap, Request, StatusCode},
+        middleware,
+        routing::get,
+        Router,
+    };
+    use predictiq_api::correlation::{correlation_id_middleware, REQUEST_ID_HEADER};
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    const VALID_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    /// Router whose handler echoes the `X-Request-ID` it observes, proving the
+    /// middleware normalises the header before the handler runs.
+    fn app() -> Router {
+        Router::new()
+            .route(
+                "/",
+                get(|headers: HeaderMap| async move {
+                    headers
+                        .get(REQUEST_ID_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_owned()
+                }),
+            )
+            .layer(middleware::from_fn(correlation_id_middleware))
+    }
+
+    async fn send(id: Option<&str>) -> (StatusCode, Option<String>, String) {
+        let mut builder = Request::builder().uri("/");
+        if let Some(id) = id {
+            builder = builder.header(REQUEST_ID_HEADER, id);
+        }
+        let response = app()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let header = response
+            .headers()
+            .get(REQUEST_ID_HEADER)
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, header, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    // ── Reuse of a valid inbound ID ──────────────────────────────────────────
+
+    #[tokio::test]
+    async fn valid_inbound_id_is_reused() {
+        let (status, header, body) = send(Some(VALID_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header.as_deref(), Some(VALID_ID));
+        assert_eq!(body, VALID_ID);
+    }
+
+    // ── Generation when absent or malformed ──────────────────────────────────
+
+    #[tokio::test]
+    async fn missing_header_generates_a_uuid_v4() {
+        let (status, header, body) = send(None).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = header.expect("response must echo a generated x-request-id");
+        let parsed = Uuid::parse_str(&id).expect("generated id must be a UUID");
+        assert_eq!(parsed.get_version_num(), 4);
+        assert_eq!(body, id, "handler must see the generated id");
+    }
+
+    #[tokio::test]
+    async fn generated_ids_are_unique_per_request() {
+        let (_, first, _) = send(None).await;
+        let (_, second, _) = send(None).await;
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn malformed_inbound_id_is_replaced() {
+        for bad in ["not-a-uuid", "550e8400-e29b", "6ba7b810-9dad-11d1-80b4-00c04fd430c8"] {
+            let (status, header, body) = send(Some(bad)).await;
+            assert_eq!(status, StatusCode::OK);
+            let id = header.expect("response must echo a replacement x-request-id");
+            assert_ne!(id, bad, "malformed id {bad:?} must not be echoed back");
+            assert!(Uuid::parse_str(&id).is_ok(), "replacement must be a UUID");
+            assert_eq!(body, id, "handler must see the replacement id");
+        }
+    }
+
+    // ── Response header echo ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn response_always_echoes_request_id_header() {
+        for inbound in [None, Some(VALID_ID), Some("garbage")] {
+            let (_, header, _) = send(inbound).await;
+            assert!(
+                header.is_some(),
+                "response header {REQUEST_ID_HEADER} must be present for inbound {inbound:?}"
+            );
+        }
+    }
+
+    // ── Handler visibility ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn handler_sees_the_same_id_as_the_response() {
+        let (_, header, body) = send(Some(VALID_ID)).await;
+        assert_eq!(body, header.unwrap());
+    }
+}
