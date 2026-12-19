@@ -1,5 +1,6 @@
 #![cfg(test)]
 use super::*;
+use crate::errors::ErrorCode;
 use soroban_sdk::testutils::{Address as _, Ledger};
 use soroban_sdk::{Address, Env, Vec, String, token};
 
@@ -303,5 +304,106 @@ fn test_transfer_failure_returns_error_not_panic() {
     assert!(
         result.is_err(),
         "expected TransferFailed error, got Ok"
+    );
+}
+
+/// Issue #2053: Unsupported asset type — a settlement token that is not on the
+/// configured allowlist must be rejected at market creation.
+#[test]
+fn test_unsupported_asset_type_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let contract_id = e.register(PredictIQ, ());
+    let client = PredictIQClient::new(&e, &contract_id);
+    client.initialize(&admin, &100);
+
+    // Configure an allowlist that does NOT include the asset we will pass.
+    let allowed = Address::generate(&e);
+    client.add_allowed_token(&allowed);
+
+    let unsupported_asset = Address::generate(&e);
+    assert!(!client.is_token_allowed(&unsupported_asset));
+
+    let creator = Address::generate(&e);
+    let description = String::from_str(&e, "Unsupported asset market");
+    let mut options = Vec::new(&e);
+    options.push_back(String::from_str(&e, "Yes"));
+    options.push_back(String::from_str(&e, "No"));
+
+    let oracle_config = types::OracleConfig {
+        oracle_address: Address::generate(&e),
+        feed_id: String::from_str(&e, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        min_responses: 1,
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+
+    let result = client.try_create_market(
+        &creator,
+        &description,
+        &options,
+        &1000,
+        &2000,
+        &oracle_config,
+        &types::MarketTier::Basic,
+        &unsupported_asset,
+        &0,
+        &0,
+    );
+    assert_eq!(result, Err(Ok(ErrorCode::TokenNotAllowed)));
+}
+
+/// Issue #2053: Malformed asset identifier — an address that is not a deployed
+/// token contract must fail when used as a settlement asset, not panic.
+#[test]
+fn test_malformed_asset_identifier_rejected() {
+    let e = Env::default();
+    e.mock_all_auths();
+
+    let admin = Address::generate(&e);
+    let contract_id = e.register(PredictIQ, ());
+    let client = PredictIQClient::new(&e, &contract_id);
+    client.initialize(&admin, &100);
+
+    // A random address is not a token contract: no balance/transfer entrypoints.
+    let malformed_asset = Address::generate(&e);
+
+    let creator = Address::generate(&e);
+    let description = String::from_str(&e, "Malformed asset market");
+    let mut options = Vec::new(&e);
+    options.push_back(String::from_str(&e, "Yes"));
+    options.push_back(String::from_str(&e, "No"));
+
+    let oracle_config = types::OracleConfig {
+        oracle_address: Address::generate(&e),
+        feed_id: String::from_str(&e, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        min_responses: 1,
+        max_staleness_seconds: 3600,
+        max_confidence_bps: 200,
+        strike_price: None,
+    };
+
+    let market_id = client.create_market(
+        &creator,
+        &description,
+        &options,
+        &1000,
+        &2000,
+        &oracle_config,
+        &types::MarketTier::Basic,
+        &malformed_asset,
+        &0,
+        &0,
+    );
+
+    // Betting against a non-token address must return an error, not panic.
+    let bettor = Address::generate(&e);
+    let result = client.try_place_bet(&bettor, &market_id, &0, &500_000, &malformed_asset, &None);
+    assert!(
+        result.is_err(),
+        "expected error for malformed asset identifier, got Ok"
     );
 }

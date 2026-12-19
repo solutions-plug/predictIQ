@@ -120,6 +120,75 @@ mod resolve_market_tests {
         assert_eq!(req.outcome_index, 2);
     }
 
+    // ---------------------------------------------------------------------------
+    // Outcome index validation tests
+    // ---------------------------------------------------------------------------
+
+    /// Valid outcome indices (0-based, strictly below the outcome count) are
+    /// accepted and returned as `i32`.
+    #[test]
+    fn test_validate_outcome_index_accepts_valid_indices() {
+        use crate::validation::validate_outcome_index;
+
+        assert_eq!(validate_outcome_index(0, 1).unwrap(), 0);
+        assert_eq!(validate_outcome_index(0, 3).unwrap(), 0);
+        assert_eq!(validate_outcome_index(1, 3).unwrap(), 1);
+        assert_eq!(validate_outcome_index(2, 3).unwrap(), 2);
+        assert_eq!(validate_outcome_index(0, u32::MAX).unwrap(), 0);
+    }
+
+    /// An index equal to or greater than the outcome count is rejected as
+    /// out-of-range with a 400-mapped `ValidationError`.
+    #[test]
+    fn test_validate_outcome_index_rejects_out_of_range() {
+        use crate::validation::validate_outcome_index;
+
+        for (index, count) in [(1, 1), (3, 3), (5, 2), (0, 0), (u32::MAX, 1)] {
+            let err = validate_outcome_index(index, count)
+                .expect_err("out-of-range index must be rejected");
+            assert_eq!(err.error, "invalid_outcome_index");
+            assert_eq!(err.field, "outcome_index");
+            assert!(
+                err.message.contains("out of range"),
+                "unexpected message: {}",
+                err.message
+            );
+        }
+    }
+
+    /// An index that overflows the on-chain `i32` type is rejected even when
+    /// the market's outcome count would otherwise allow it.
+    #[test]
+    fn test_validate_outcome_index_rejects_i32_overflow() {
+        use crate::validation::validate_outcome_index;
+
+        let err = validate_outcome_index(i32::MAX as u32 + 1, u32::MAX)
+            .expect_err("index above i32::MAX must be rejected");
+        assert_eq!(err.error, "invalid_outcome_index");
+        assert_eq!(err.field, "outcome_index");
+        assert!(
+            err.message.contains("exceeds the maximum supported value"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+
+    /// A missing `outcome_index` field fails deserialisation, and a
+    /// non-numeric value is rejected by the JSON extractor.
+    #[test]
+    fn test_resolve_market_request_rejects_missing_and_non_numeric_outcome_index() {
+        use crate::handlers::ResolveMarketRequest;
+
+        let missing = serde_json::from_str::<ResolveMarketRequest>(r#"{}"#);
+        assert!(missing.is_err(), "missing outcome_index must fail to deserialise");
+
+        let non_numeric = serde_json::from_str::<ResolveMarketRequest>(r#"{"outcome_index": "abc"}"#);
+        assert!(non_numeric.is_err(), "non-numeric outcome_index must fail to deserialise");
+
+        let negative = serde_json::from_str::<ResolveMarketRequest>(r#"{"outcome_index": -1}"#);
+        assert!(negative.is_err(), "negative outcome_index must fail to deserialise");
+    }
+
     /// Verifies that `InvalidationResult` serialises correctly.
     #[test]
     fn test_invalidation_result_serialises() {

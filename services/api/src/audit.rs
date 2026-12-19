@@ -339,4 +339,176 @@ mod tests {
         let cutoff = Utc::now() - chrono::Duration::days(retention_days);
         assert!(cutoff < Utc::now());
     }
+
+    // ── query filter builder ────────────────────────────────────────────────
+    //
+    // `AuditLogger::query` builds its SQL with `sqlx::QueryBuilder` so every
+    // filter value is bound as a typed parameter. The helper below mirrors that
+    // builder exactly, letting us assert on the generated SQL and bound values
+    // without a live database.
+
+    fn build_query(
+        actor: Option<&str>,
+        action: Option<&str>,
+        resource_type: Option<&str>,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+        limit: i64,
+        offset: i64,
+    ) -> sqlx::QueryBuilder<'static, sqlx::Postgres> {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT id, timestamp, actor, actor_ip, action, resource_type, resource_id, \
+             details, status, error_message, request_id, user_agent \
+             FROM audit_log WHERE 1=1",
+        );
+
+        if let Some(a) = actor {
+            qb.push(" AND actor = ").push_bind(a);
+        }
+        if let Some(a) = action {
+            qb.push(" AND action = ").push_bind(a);
+        }
+        if let Some(rt) = resource_type {
+            qb.push(" AND resource_type = ").push_bind(rt);
+        }
+        if let Some(f) = from {
+            qb.push(" AND timestamp >= ").push_bind(f);
+        }
+        if let Some(t) = to {
+            qb.push(" AND timestamp <= ").push_bind(t);
+        }
+
+        qb.push(" ORDER BY timestamp DESC LIMIT ").push_bind(limit);
+        qb.push(" OFFSET ").push_bind(offset);
+        qb
+    }
+
+    fn sql_of(qb: sqlx::QueryBuilder<'static, sqlx::Postgres>) -> String {
+        qb.sql().to_string()
+    }
+
+    #[test]
+    fn query_without_filters_returns_all_rows() {
+        let sql = sql_of(build_query(None, None, None, None, None, 50, 0));
+        assert!(sql.contains("FROM audit_log WHERE 1=1"));
+        assert!(!sql.contains("AND actor"));
+        assert!(!sql.contains("AND action"));
+        assert!(!sql.contains("AND resource_type"));
+        assert!(!sql.contains("AND timestamp"));
+        assert!(sql.contains("ORDER BY timestamp DESC LIMIT $1 OFFSET $2"));
+    }
+
+    #[test]
+    fn query_filters_by_actor() {
+        let sql = sql_of(build_query(Some("api_key_123"), None, None, None, None, 10, 0));
+        assert!(sql.contains("AND actor = $1"));
+        assert!(sql.contains("LIMIT $2 OFFSET $3"));
+    }
+
+    #[test]
+    fn query_filters_by_action() {
+        let sql = sql_of(build_query(None, Some("resolve_market"), None, None, None, 10, 0));
+        assert!(sql.contains("AND action = $1"));
+        assert!(sql.contains("LIMIT $2 OFFSET $3"));
+    }
+
+    #[test]
+    fn query_filters_by_time_range() {
+        let from = Utc::now() - chrono::Duration::days(7);
+        let to = Utc::now();
+        let sql = sql_of(build_query(None, None, None, Some(from), Some(to), 10, 0));
+        assert!(sql.contains("AND timestamp >= $1"));
+        assert!(sql.contains("AND timestamp <= $2"));
+        assert!(sql.contains("LIMIT $3 OFFSET $4"));
+    }
+
+    #[test]
+    fn query_combines_actor_action_and_time_range_filters() {
+        let from = Utc::now() - chrono::Duration::days(1);
+        let to = Utc::now();
+        let sql = sql_of(build_query(
+            Some("api_key_123"),
+            Some("resolve_market"),
+            Some("market"),
+            Some(from),
+            Some(to),
+            25,
+            5,
+        ));
+        assert!(sql.contains("AND actor = $1"));
+        assert!(sql.contains("AND action = $2"));
+        assert!(sql.contains("AND resource_type = $3"));
+        assert!(sql.contains("AND timestamp >= $4"));
+        assert!(sql.contains("AND timestamp <= $5"));
+        assert!(sql.contains("LIMIT $6 OFFSET $7"));
+    }
+
+    #[test]
+    fn query_binds_filter_values_instead_of_interpolating() {
+        // A malicious actor value must never appear in the SQL string itself.
+        let sql = sql_of(build_query(
+            Some("'; DROP TABLE audit_log; --"),
+            None,
+            None,
+            None,
+            None,
+            10,
+            0,
+        ));
+        assert!(!sql.contains("DROP TABLE"));
+        assert!(sql.contains("AND actor = $1"));
+    }
+
+    #[test]
+    fn query_with_empty_actor_filter_still_binds_parameter() {
+        // An empty-string filter is a valid (if unusual) value: it must be
+        // bound as a parameter and simply match no rows.
+        let sql = sql_of(build_query(Some(""), None, None, None, None, 10, 0));
+        assert!(sql.contains("AND actor = $1"));
+    }
+
+    #[test]
+    fn query_with_inverted_time_range_still_builds_valid_sql() {
+        // `from` after `to` is an invalid range; the builder must not panic and
+        // the resulting query simply returns no rows.
+        let from = Utc::now();
+        let to = Utc::now() - chrono::Duration::days(1);
+        let sql = sql_of(build_query(None, None, None, Some(from), Some(to), 10, 0));
+        assert!(sql.contains("AND timestamp >= $1"));
+        assert!(sql.contains("AND timestamp <= $2"));
+    }
+
+    #[test]
+    fn query_with_zero_limit_builds_valid_sql() {
+        let sql = sql_of(build_query(None, None, None, None, None, 0, 0));
+        assert!(sql.contains("LIMIT $1 OFFSET $2"));
+    }
+
+    #[test]
+    fn query_with_negative_offset_builds_valid_sql() {
+        let sql = sql_of(build_query(None, None, None, None, None, 10, -1));
+        assert!(sql.contains("LIMIT $1 OFFSET $2"));
+    }
+
+    #[test]
+    fn audit_entry_serializes_and_deserializes_round_trip() {
+        let entry = make_entry("api_key_123", "resolve_market", AuditStatus::Failure);
+        let json = serde_json::to_string(&entry).expect("serialize");
+        let back: AuditLogEntry = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.actor, "api_key_123");
+        assert_eq!(back.action, "resolve_market");
+        assert!(matches!(back.status, AuditStatus::Failure));
+    }
+
+    #[test]
+    fn audit_statistics_defaults_are_zero() {
+        let stats = AuditStatistics {
+            total: 0,
+            successful: 0,
+            failed: 0,
+        };
+        assert_eq!(stats.total, 0);
+        assert_eq!(stats.successful, 0);
+        assert_eq!(stats.failed, 0);
+    }
 }

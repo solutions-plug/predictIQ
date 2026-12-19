@@ -362,6 +362,42 @@ impl BlockchainClient {
         })
     }
 
+    /// Construct a client for tests without requiring a full `Config`/`Database`.
+    ///
+    /// Uses a minimal in-memory cache and default key schema so unit tests can
+    /// exercise `rpc_call` against a mock RPC server.
+    #[cfg(test)]
+    pub fn new_for_test(
+        rpc_url: String,
+        cache: RedisCache,
+        metrics: Metrics,
+        http: Client,
+        retry_attempts: u32,
+    ) -> Self {
+        Self {
+            http,
+            rpc_url,
+            network: "test".to_string(),
+            contract_id: "test-contract".to_string(),
+            key_schema: ContractKeySchema::default(),
+            retry_attempts: retry_attempts.max(1),
+            retry_base_delay_ms: 1,
+            rpc_backoff_jitter_factor: 0.0,
+            event_poll_interval: Duration::from_secs(1),
+            tx_poll_interval: Duration::from_secs(1),
+            confirmation_ledger_lag: 1,
+            sync_market_ids: Vec::new(),
+            cache,
+            db: Database::new_for_test(),
+            metrics,
+            monitor: Arc::new(MonitoringState::default()),
+            expected_passphrase: String::new(),
+            watched_tx_ttl: WATCHED_TX_TTL_DEFAULT,
+            watched_tx_max_size: WATCHED_TX_MAX_SIZE,
+            is_production: false,
+        }
+    }
+
     /// Probe whether `BLOCKCHAIN_RPC_URL` is reachable within a 5-second window.
     ///
     /// Unlike `validate_network_passphrase`, this probe:

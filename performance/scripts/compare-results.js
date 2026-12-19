@@ -22,17 +22,31 @@ const path = require("path");
 const REPORTS_DIR = path.join(__dirname, "..", "backend", "reports");
 const BASELINES_DIR = path.join(__dirname, "..", ".performance-baselines");
 
+/**
+ * Parse CLI arguments into a plain options object.
+ * Pure helper so it can be unit tested without spawning the script.
+ */
+function parseArgs(argv, env = process.env) {
+  const args = Array.isArray(argv) ? argv : [];
+  const saveBaseline = args.includes("--save-baseline");
+  const branchIdx = args.indexOf("--branch");
+  const branch =
+    branchIdx !== -1 && args[branchIdx + 1]
+      ? args[branchIdx + 1]
+      : env.GITHUB_REF_NAME || "main";
+  const thresholdIdx = args.indexOf("--threshold");
+  const parsedThreshold =
+    thresholdIdx !== -1 ? parseFloat(args[thresholdIdx + 1]) : NaN;
+  const regressionThreshold = Number.isFinite(parsedThreshold)
+    ? parsedThreshold
+    : 10;
+  return { saveBaseline, branch, regressionThreshold };
+}
+
 // Parse CLI arguments
-const args = process.argv.slice(2);
-const saveBaseline = args.includes("--save-baseline");
-const branchIdx = args.indexOf("--branch");
-const branch =
-  branchIdx !== -1
-    ? args[branchIdx + 1]
-    : process.env.GITHUB_REF_NAME || "main";
-const thresholdIdx = args.indexOf("--threshold");
-const regressionThreshold =
-  thresholdIdx !== -1 ? parseFloat(args[thresholdIdx + 1]) : 10;
+const { saveBaseline, branch, regressionThreshold } = parseArgs(
+  process.argv.slice(2),
+);
 
 // Ensure baselines directory exists
 if (!fs.existsSync(BASELINES_DIR)) {
@@ -89,7 +103,12 @@ function saveAsBaseline(testName, branchName, results) {
 /**
  * Compare two metric values and calculate regression percentage
  */
-function compareMetrics(baseline, current, metricPath) {
+function compareMetrics(
+  baseline,
+  current,
+  metricPath,
+  threshold = regressionThreshold,
+) {
   const baselineValue = getNestedValue(baseline, metricPath);
   const currentValue = getNestedValue(current, metricPath);
 
@@ -102,7 +121,7 @@ function compareMetrics(baseline, current, metricPath) {
     baseline: baselineValue,
     current: currentValue,
     change: change,
-    regression: change > regressionThreshold,
+    regression: change > threshold,
   };
 }
 
@@ -110,6 +129,9 @@ function compareMetrics(baseline, current, metricPath) {
  * Get nested object value by dot-notation path
  */
 function getNestedValue(obj, path) {
+  if (obj === null || obj === undefined || typeof path !== "string") {
+    return null;
+  }
   return path.split(".").reduce((current, key) => {
     return current && current[key] !== undefined ? current[key] : null;
   }, obj);
@@ -175,8 +197,8 @@ const METRICS = [
 /**
  * Main comparison logic
  */
-function compareResults(testName, currentResults) {
-  const baseline = loadBaseline(testName, branch);
+function compareResults(testName, currentResults, branchName = branch) {
+  const baseline = loadBaseline(testName, branchName);
 
   if (!baseline) {
     const baselineFile = path.join(

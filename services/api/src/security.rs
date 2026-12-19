@@ -927,4 +927,175 @@ mod tests {
     fn malformed_x_real_ip_falls_back_to_socket() {
         let headers = xri("::invalid-ipv6");
         let ci = addr("172.16.0.1:80");
-        assert
+        assert_eq!(extract_client_ip(&headers, Some(&ci), true), "172.16.0.1");
+    }
+
+    // ── #2025: API security helper tests ──────────────────────────────────
+
+    fn api_key_headers(value: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(v) = value {
+            h.insert("x-api-key", v.parse().unwrap());
+        }
+        h
+    }
+
+    async fn api_key_status(auth: Arc<ApiKeyAuth>, headers: HeaderMap) -> StatusCode {
+        use axum::{middleware, routing::get, Router};
+        use tower::ServiceExt;
+
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(middleware::from_fn_with_state(
+                auth,
+                super::api_key_middleware,
+            ));
+
+        let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        *request.headers_mut() = headers;
+
+        app.oneshot(request).await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_accepts_valid_key() {
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+        let status = api_key_status(auth, api_key_headers(Some("valid-key"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_missing_key() {
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+        let status = api_key_status(auth, api_key_headers(None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_empty_key() {
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+        let status = api_key_status(auth, api_key_headers(Some(""))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_wrong_key() {
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+        let status = api_key_status(auth, api_key_headers(Some("wrong-key"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_wrong_scheme_credentials() {
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+        // A bearer-style credential in the API key header is not a valid key.
+        let status = api_key_status(auth, api_key_headers(Some("Bearer valid-key"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_malformed_header_value() {
+        let auth = Arc::new(ApiKeyAuth::new(vec!["valid-key".to_string()]));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            HeaderValue::from_bytes(b"bad\xffkey").unwrap(),
+        );
+        let status = api_key_status(auth, headers).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_key_middleware_rejects_when_no_keys_configured() {
+        let auth = Arc::new(ApiKeyAuth::new(vec![]));
+        let status = api_key_status(auth, api_key_headers(Some("valid-key"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn api_key_verify_handles_valid_missing_and_malformed_keys() {
+        let auth = ApiKeyAuth::new(vec!["valid-key".to_string()]);
+        assert!(auth.verify("valid-key"));
+        assert!(!auth.verify(""));
+        assert!(!auth.verify("wrong-key"));
+        assert!(!auth.verify("Bearer valid-key"));
+        assert!(!auth.verify("valid-key "));
+    }
+
+    #[test]
+    fn api_key_verify_rejects_everything_when_unconfigured() {
+        let auth = ApiKeyAuth::new(vec![]);
+        assert!(!auth.verify(""));
+        assert!(!auth.verify("valid-key"));
+    }
+
+    #[test]
+    fn hash_api_key_is_stable_and_distinguishes_keys() {
+        assert_eq!(hash_api_key("valid-key"), hash_api_key("valid-key"));
+        assert_ne!(hash_api_key("valid-key"), hash_api_key("other-key"));
+        assert_eq!(hash_api_key("valid-key").len(), 64);
+    }
+
+    #[test]
+    fn ip_whitelist_allows_all_when_empty() {
+        let wl = IpWhitelist::new(vec![]);
+        assert!(wl.is_allowed("1.2.3.4"));
+        assert!(wl.is_allowed("not-an-ip"));
+    }
+
+    #[test]
+    fn ip_whitelist_checks_membership_and_rejects_malformed() {
+        let wl = IpWhitelist::new(vec!["10.0.0.1".parse().unwrap()]);
+        assert!(wl.is_allowed("10.0.0.1"));
+        assert!(!wl.is_allowed("10.0.0.2"));
+        assert!(!wl.is_allowed(""));
+        assert!(!wl.is_allowed("not-an-ip"));
+    }
+
+    #[test]
+    fn signing_verify_signature_accepts_valid_and_rejects_malformed() {
+        let payload = b"payload";
+        let sig = super::signing::generate_signature(payload, "secret").unwrap();
+        assert!(super::signing::verify_signature(payload, &sig, "secret"));
+        assert!(!super::signing::verify_signature(payload, &sig, "other-secret"));
+        assert!(!super::signing::verify_signature(payload, "", "secret"));
+        assert!(!super::signing::verify_signature(payload, "not-base64!!", "secret"));
+    }
+
+    #[test]
+    fn signing_verify_signature_with_rotation_handles_previous_key() {
+        let payload = b"payload";
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let prev_sig = super::signing::generate_signature(payload, "prev").unwrap();
+
+        assert!(super::signing::verify_signature_with_rotation(
+            payload,
+            &prev_sig,
+            "current",
+            Some("prev"),
+            now,
+            300
+        ));
+        // Outside the grace period the previous key is rejected.
+        assert!(!super::signing::verify_signature_with_rotation(
+            payload,
+            &prev_sig,
+            "current",
+            Some("prev"),
+            now - 1000,
+            300
+        ));
+        // Without a previous key the signature is rejected.
+        assert!(!super::signing::verify_signature_with_rotation(
+            payload,
+            &prev_sig,
+            "current",
+            None,
+            now,
+            300
+        ));
+    }
+}

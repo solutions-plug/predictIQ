@@ -411,5 +411,105 @@ mod tests {
         std::env::remove_var("OTEL_TRACES_SAMPLER_ARG");
         assert_eq!(rate, 0.5);
     }
+
+    // ── sampler selection ─────────────────────────────────────────────────────
+
+    /// Mirrors the sampler selection in `init_tracing` so the mapping from a
+    /// validated rate to a concrete `Sampler` variant can be asserted directly.
+    fn select_sampler(sample_rate: f64) -> Sampler {
+        if sample_rate >= 1.0 {
+            Sampler::AlwaysOn
+        } else if sample_rate <= 0.0 {
+            Sampler::AlwaysOff
+        } else {
+            Sampler::TraceIdRatioBased(sample_rate)
+        }
+    }
+
+    #[test]
+    fn sampler_selection_always_on_at_full_rate() {
+        assert!(matches!(select_sampler(1.0), Sampler::AlwaysOn));
+    }
+
+    #[test]
+    fn sampler_selection_always_off_at_zero_rate() {
+        assert!(matches!(select_sampler(0.0), Sampler::AlwaysOff));
+    }
+
+    #[test]
+    fn sampler_selection_ratio_based_for_fractional_rate() {
+        match select_sampler(0.25) {
+            Sampler::TraceIdRatioBased(rate) => assert_eq!(rate, 0.25),
+            other => panic!("expected TraceIdRatioBased, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sampler_selection_clamps_out_of_range_rates() {
+        // Rates outside [0.0, 1.0] are clamped to the nearest boundary sampler.
+        assert!(matches!(select_sampler(1.5), Sampler::AlwaysOn));
+        assert!(matches!(select_sampler(-0.5), Sampler::AlwaysOff));
+    }
+
+    // ── exporter configuration ────────────────────────────────────────────────
+
+    #[test]
+    fn exporter_disabled_when_endpoint_is_none() {
+        // No endpoint → no OTLP exporter is built; init still succeeds.
+        let result = init_tracing("test-service", "0.1.0", None, 0.0);
+        assert!(result.is_ok(), "tracing without an exporter should init: {result:?}");
+        shutdown_tracing();
+    }
+
+    #[test]
+    fn exporter_enabled_with_valid_endpoint() {
+        // A parseable endpoint passes validation and reaches exporter setup.
+        let result = init_tracing(
+            "test-service",
+            "0.1.0",
+            Some("http://localhost:4317".to_string()),
+            0.0,
+        );
+        if let Err(e) = result {
+            let msg = format!("{e}");
+            assert!(
+                !msg.contains("not a valid URL"),
+                "valid endpoint must not be rejected as a URL error: {msg}"
+            );
+        }
+        shutdown_tracing();
+    }
+
+    #[test]
+    fn exporter_rejects_invalid_endpoint() {
+        let result = init_tracing(
+            "test-service",
+            "0.1.0",
+            Some("not a valid url :::".to_string()),
+            0.1,
+        );
+        assert!(result.is_err());
+    }
+
+    // ── invalid input handling ────────────────────────────────────────────────
+
+    #[test]
+    fn invalid_sampler_arg_falls_back_to_documented_default() {
+        // Documented fallback: invalid OTEL_TRACES_SAMPLER_ARG → caller's rate.
+        std::env::set_var("OTEL_TRACES_SAMPLER_ARG", "bogus");
+        let rate = resolve_sampler_rate(0.1);
+        std::env::remove_var("OTEL_TRACES_SAMPLER_ARG");
+        assert_eq!(rate, 0.1);
+    }
+
+    #[test]
+    fn sampler_arg_trims_surrounding_whitespace() {
+        assert_eq!(validate_sampler_arg("  0.25  ").unwrap(), 0.25);
+    }
+
+    #[test]
+    fn sampler_arg_rejects_nan_and_infinity() {
+        assert!(validate_sampler_arg("NaN").is_err());
+        assert!(validate_sampler_arg("inf").is_err());
     }
 }

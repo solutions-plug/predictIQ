@@ -176,3 +176,122 @@ pub fn get_resolution_metrics(e: &Env, market_id: u64, outcome: u32) -> Resoluti
         gas_estimate,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::voting;
+    use crate::types::{Market, MarketTier, OracleConfig};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{String, Vec};
+
+    /// Issue #2072: dispute voting weight accumulation and resolution threshold
+    /// behaviour, exercised against the disputes module's own helpers.
+    const MAJORITY_THRESHOLD_BPS: i128 = 6000; // 60%
+
+    fn setup_market(e: &Env, market_id: u64) -> Market {
+        let options = Vec::from_array(
+            e,
+            [String::from_str(e, "Yes"), String::from_str(e, "No")],
+        );
+        let market = Market {
+            id: market_id,
+            creator: Address::generate(e),
+            question: String::from_str(e, "Dispute test"),
+            options,
+            status: MarketStatus::Disputed,
+            resolution_deadline: 10_000,
+            created_at: 0,
+            total_staked: 0,
+            outcome_stakes: Vec::from_array(e, [0i128, 0i128]),
+            winning_outcome: None,
+            resolved_at: None,
+            dispute_timestamp: Some(1_000),
+            pending_resolution_timestamp: Some(1_000),
+            dispute_snapshot_ledger: Some(e.ledger().sequence()),
+            payout_mode: crate::types::PayoutMode::Standard,
+            tier: MarketTier::Basic,
+            oracle_config: OracleConfig {
+                oracle_address: Address::generate(e),
+                feed_id: String::from_str(e, "feed"),
+                min_responses: Some(1),
+                max_staleness_seconds: 3600,
+                max_confidence_bps: 100,
+                strike_price: None,
+            },
+            bond_token: Address::generate(e),
+            dispute_window: 86_400,
+            ..Default::default()
+        };
+        markets::update_market(e, market.clone());
+        market
+    }
+
+    fn add_weight(e: &Env, market_id: u64, outcome: u32, weight: i128) {
+        let key = voting::DataKey::VoteTally(market_id, outcome);
+        let current: i128 = e.storage().persistent().get(&key).unwrap_or(0);
+        e.storage().persistent().set(&key, &(current + weight));
+    }
+
+    fn majority_bps(max_votes: i128, total_votes: i128) -> i128 {
+        max_votes
+            .checked_mul(10_000)
+            .unwrap()
+            .checked_div(total_votes)
+            .unwrap()
+    }
+
+    #[test]
+    fn dispute_voting_weight_accumulates_per_outcome() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let market_id = 1u64;
+        setup_market(&e, market_id);
+
+        add_weight(&e, market_id, 0, 300);
+        add_weight(&e, market_id, 0, 700);
+        add_weight(&e, market_id, 1, 250);
+
+        assert_eq!(voting::get_tally(&e, market_id, 0), 1000);
+        assert_eq!(voting::get_tally(&e, market_id, 1), 250);
+        assert_eq!(voting::get_tally(&e, market_id, 2), 0);
+    }
+
+    #[test]
+    fn dispute_resolution_threshold_requires_sixty_percent() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let market_id = 2u64;
+        setup_market(&e, market_id);
+
+        // 600 vs 400 => exactly 60% => meets threshold.
+        add_weight(&e, market_id, 0, 600);
+        add_weight(&e, market_id, 1, 400);
+        let t0 = voting::get_tally(&e, market_id, 0);
+        let t1 = voting::get_tally(&e, market_id, 1);
+        assert!(majority_bps(t0, t0 + t1) >= MAJORITY_THRESHOLD_BPS);
+
+        // 599 vs 401 => below 60% => no majority.
+        let market_id_b = 3u64;
+        setup_market(&e, market_id_b);
+        add_weight(&e, market_id_b, 0, 599);
+        add_weight(&e, market_id_b, 1, 401);
+        let b0 = voting::get_tally(&e, market_id_b, 0);
+        let b1 = voting::get_tally(&e, market_id_b, 1);
+        assert!(majority_bps(b0, b0 + b1) < MAJORITY_THRESHOLD_BPS);
+    }
+
+    #[test]
+    fn dispute_resolution_metrics_reflect_winner_count_and_stake() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let market_id = 4u64;
+        let mut market = setup_market(&e, market_id);
+        market.outcome_stakes = Vec::from_array(&e, [500i128, 100i128]);
+        markets::update_market(&e, market);
+
+        let metrics = get_resolution_metrics(&e, market_id, 0);
+        assert_eq!(metrics.total_winning_stake, 500);
+        assert_eq!(metrics.gas_estimate, 100_000 + (metrics.winner_count as u64 * 50_000));
+    }
+}

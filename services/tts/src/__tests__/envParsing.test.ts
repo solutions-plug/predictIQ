@@ -188,4 +188,69 @@ describe('parsePositiveIntEnv', () => {
       ).toThrow(/Invalid TTS_MAX_INPUT_LENGTH/);
     });
   });
+
+  // -------------------------------------------------------------------------
+  // Table-driven coverage of missing, malformed and valid values
+  // -------------------------------------------------------------------------
+
+  describe('table-driven cases', () => {
+    const validCases: Array<[string, string, number, number]> = [
+      ['TTS_RATE_LIMIT_MAX', '1', 100, 1],
+      ['TTS_RATE_LIMIT_MAX', '  42  ', 100, 42],
+      ['TTS_RATE_LIMIT_WINDOW_MS', '60000', 60000, 60000],
+      ['TTS_CACHE_TTL_MS', '86400000', 1000, 86400000],
+      ['TTS_CACHE_MAX_ENTRIES', '500', 1000, 500],
+      ['TTS_MAX_INPUT_LENGTH', '9007199254740991', 5000, 9007199254740991],
+    ];
+
+    it.each(validCases)(
+      'parses %s=%p into %d',
+      (name, raw, defaultValue, expected) => {
+        expect(parsePositiveIntEnv(name, defaultValue, envWith({ [name]: raw }))).toBe(expected);
+      },
+    );
+
+    const defaultCases: Array<[string, string | undefined, number]> = [
+      ['TTS_RATE_LIMIT_MAX', undefined, 100],
+      ['TTS_RATE_LIMIT_WINDOW_MS', undefined, 60000],
+      ['TTS_CACHE_TTL_MS', undefined, 86400000],
+      ['TTS_CACHE_MAX_ENTRIES', undefined, 1000],
+      ['TTS_MAX_INPUT_LENGTH', undefined, 5000],
+      ['TTS_RATE_LIMIT_MAX', '', 100],
+      ['TTS_RATE_LIMIT_MAX', '   ', 100],
+      ['TTS_CACHE_TTL_MS', '\t\n', 86400000],
+    ];
+
+    it.each(defaultCases)(
+      'falls back to the default %d when %s is %p',
+      (name, raw, defaultValue) => {
+        expect(parsePositiveIntEnv(name, defaultValue, envWith({ [name]: raw }))).toBe(defaultValue);
+      },
+    );
+
+    const malformedCases: Array<[string, string]> = [
+      ['TTS_RATE_LIMIT_MAX', 'abc'],
+      ['TTS_RATE_LIMIT_MAX', '10.5'],
+      ['TTS_RATE_LIMIT_MAX', '0'],
+      ['TTS_CACHE_MAX_ENTRIES', '0'],
+      ['TTS_RATE_LIMIT_MAX', '-1'],
+      ['TTS_RATE_LIMIT_MAX', '1e3'],
+      ['TTS_RATE_LIMIT_MAX', '0x10'],
+      ['TTS_RATE_LIMIT_MAX', '12abc'],
+      ['TTS_RATE_LIMIT_MAX', '9007199254740992'],
+      ['TTS_RATE_LIMIT_WINDOW_MS', 'NaN'],
+      ['TTS_CACHE_TTL_MS', 'Infinity'],
+      ['TTS_CACHE_MAX_ENTRIES', '1 000'],
+      ['TTS_MAX_INPUT_LENGTH', '+5'],
+    ];
+
+    it.each(malformedCases)(
+      'rejects %s=%p with a descriptive error',
+      (name, raw) => {
+        expect(() => parsePositiveIntEnv(name, 100, envWith({ [name]: raw }))).toThrow(
+          `Invalid ${name}: expected a positive integer, got "${raw}"`,
+        );
+      },
+    );
+  });
 });

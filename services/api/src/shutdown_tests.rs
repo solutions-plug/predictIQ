@@ -374,3 +374,153 @@ async fn test_server_stops_accepting_before_drain_with_busy_worker() {
     // Same ordering guarantee must hold even when a worker was busy.
     assert_server_stops_before_worker_drain(&log);
 }
+
+/// Forced termination: a worker that never reports completion makes
+/// `shutdown` return `Err` once the timeout elapses, and the error reports how
+/// many workers did complete.
+#[tokio::test]
+async fn test_forced_termination_after_shutdown_timeout() {
+    let shutdown_coordinator = ShutdownCoordinator::new(2);
+
+    // One worker completes promptly, the other never reports completion.
+    let mut done_rx = shutdown_coordinator.subscribe();
+    let coord = shutdown_coordinator.clone();
+    let prompt_worker = tokio::spawn(async move {
+        let _ = done_rx.recv().await;
+        coord.worker_completed();
+    });
+
+    let mut stuck_rx = shutdown_coordinator.subscribe();
+    let stuck_worker = tokio::spawn(async move {
+        let _ = stuck_rx.recv().await;
+        // Ignores the shutdown signal and never calls worker_completed.
+        sleep(Duration::from_secs(60)).await;
+    });
+
+    let shutdown_result = timeout(
+        Duration::from_secs(2),
+        shutdown_coordinator.shutdown(Duration::from_millis(100)),
+    )
+    .await;
+
+    assert!(shutdown_result.is_ok(), "shutdown call itself hung");
+    let err = shutdown_result
+        .unwrap()
+        .expect_err("shutdown must fail when a worker never completes");
+    let message = err.to_string();
+    assert!(
+        message.contains("Shutdown timeout"),
+        "unexpected error message: {message}"
+    );
+    assert!(
+        message.contains("1/2"),
+        "error should report completed/total workers, got: {message}"
+    );
+
+    // The prompt worker finished; the stuck one is aborted so no task leaks.
+    let prompt_join = timeout(Duration::from_secs(1), prompt_worker).await;
+    assert!(prompt_join.is_ok(), "prompt worker did not finish");
+    assert!(prompt_join.unwrap().is_ok(), "prompt worker panicked");
+
+    stuck_worker.abort();
+    let stuck_join = timeout(Duration::from_secs(1), stuck_worker).await;
+    assert!(stuck_join.is_ok(), "stuck worker did not abort");
+    assert!(
+        stuck_join.unwrap().is_err_and(|e| e.is_cancelled()),
+        "stuck worker should have been cancelled"
+    );
+}
+
+/// Forced termination: in-flight work is abandoned cleanly — the worker task is
+/// aborted, its in-flight task is dropped, and nothing keeps running after the
+/// forced exit.
+#[tokio::test]
+async fn test_forced_exit_abandons_in_flight_work_cleanly() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let shutdown_coordinator = ShutdownCoordinator::new(1);
+    let work_finished = Arc::new(AtomicBool::new(false));
+    let work_finished_worker = work_finished.clone();
+
+    let mut shutdown_rx = shutdown_coordinator.subscribe();
+    let worker_handle = tokio::spawn(async move {
+        let _ = shutdown_rx.recv().await;
+        // In-flight work that outlives the shutdown timeout.
+        sleep(Duration::from_secs(60)).await;
+        work_finished_worker.store(true, Ordering::SeqCst);
+    });
+
+    let worker = crate::shutdown::WorkerHandle::new("stuck-worker".to_string(), worker_handle);
+
+    let shutdown_result = timeout(
+        Duration::from_secs(2),
+        shutdown_coordinator.shutdown(Duration::from_millis(100)),
+    )
+    .await;
+
+    assert!(shutdown_result.is_ok(), "shutdown call itself hung");
+    assert!(
+        shutdown_result.unwrap().is_err(),
+        "shutdown must time out while work is in flight"
+    );
+
+    // Forced exit: abort the worker and confirm it stops without finishing.
+    worker.abort();
+    let join_result = timeout(Duration::from_secs(1), worker.join()).await;
+    assert!(join_result.is_ok(), "aborted worker did not stop");
+    assert!(
+        join_result.unwrap().is_err_and(|e| e.is_cancelled()),
+        "worker should have been cancelled on forced exit"
+    );
+    assert!(
+        !work_finished.load(Ordering::SeqCst),
+        "in-flight work must be abandoned, not completed"
+    );
+}
+
+/// Normal shutdown signal path: every worker observes the cancellation token
+/// and reports completion, so `shutdown` returns `Ok` well before the timeout.
+#[tokio::test]
+async fn test_normal_shutdown_signal_path_completes_gracefully() {
+    let shutdown_coordinator = ShutdownCoordinator::new(2);
+    let log = ShutdownEventLog::new();
+
+    let workers = (0..2)
+        .map(|_| {
+            let worker_log = log.clone();
+            let coord = shutdown_coordinator.clone();
+            let token = shutdown_coordinator.token();
+            tokio::spawn(async move {
+                token.cancelled().await;
+                worker_log.record(WORKER_DRAIN_STARTED);
+                coord.worker_completed();
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let shutdown_result = timeout(
+        Duration::from_secs(2),
+        shutdown_coordinator.shutdown(Duration::from_secs(1)),
+    )
+    .await;
+
+    assert!(shutdown_result.is_ok(), "shutdown timed out");
+    assert!(
+        shutdown_result.unwrap().is_ok(),
+        "graceful shutdown should succeed when all workers complete"
+    );
+
+    for worker in workers {
+        let join_result = timeout(Duration::from_secs(1), worker).await;
+        assert!(join_result.is_ok(), "worker did not finish");
+        assert!(join_result.unwrap().is_ok(), "worker panicked");
+    }
+
+    let events = log.snapshot();
+    assert_eq!(
+        events.iter().filter(|e| **e == WORKER_DRAIN_STARTED).count(),
+        2,
+        "both workers should have drained; events: {events:?}"
+    );
+}
+}

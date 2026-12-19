@@ -43,7 +43,6 @@ by `tests/email_integration_test.sh`. Run it from the `services/api/` directory:
 # Email Replay Protection Strategy
 
 ## Overview
-=======
 
 Webhook events from SendGrid are protected against replay attacks using a two-layer defence.
 
@@ -132,13 +131,47 @@ The CI pipeline will fail if throughput drops below 80 % of the baseline.
 - **Dead-letter**: Jobs that fail 3 consecutive attempts land in the dead-letter
   set for manual inspection.
 
+# Email Template Caching & Restart Policy
+
+## Templates are compiled once at startup
+
+Email templates are embedded into the binary via `include_str!` and compiled once at
+startup by `EmailTemplateEngine::new()`. The resulting registry is cached and reused
+for every render, so no template parsing happens on the request path.
+
+## Template changes require a service restart
+
+Because templates are baked into the binary at build time, **any change to a template
+requires a service restart** (i.e. a rebuild and redeploy) to take effect. Editing a
+template file on a running host has no effect.
+
+## Why hot-reload is intentionally unsupported
+
+Hot-reload is not supported in production because:
+
+- it would require dynamic file I/O and a filesystem watcher, adding runtime
+  complexity and failure modes to the render path; and
+- template changes require review and deployment anyway, so reloading them at
+  runtime would bypass the normal review/deploy flow.
+
+## Benchmark
+
+`benches/email_templates.rs` measures cached vs. per-request template compilation
+(1 000 iterations) to confirm that per-request re-parsing is not occurring. Run it
+from `services/api/`:
+
+```bash
+cargo bench --bench email_templates
+```
+
 ## Related Files
 
 - `src/email/mod.rs` — Module root exposing the email submodules
 - `src/email/queue.rs` — Sorted-set based queue on Redis
 - `src/email/service.rs` — SendGrid integration and idempotency layer
-- `src/email/templates.rs` — Handlebars template engine
+- `src/email/templates.rs` — `EmailTemplateEngine` (embedded, startup-compiled templates)
 - `src/email/types.rs` — Job, event and suppression types
 - `src/email/webhook.rs` — SendGrid webhook handler and event processing
 - `benches/email_queue.rs` — Criterion benchmarks
+- `benches/email_templates.rs` — Cached vs. per-request template render benchmarks
 - `tests/email_integration_test.sh` — End-to-end email flow integration test

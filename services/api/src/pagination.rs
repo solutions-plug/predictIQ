@@ -566,5 +566,118 @@ mod tests {
         let v = validate_pagination(params_with_cursor(None, Some(cursor.clone()))).unwrap();
         assert_eq!(v.cursor, Some(cursor));
     }
+
+    // ── Cursor encode/decode round-trips ─────────────────────────────────────
+
+    #[test]
+    fn cursor_round_trips_through_page_response_and_validation() {
+        let items: Vec<u64> = (1..=4).collect();
+        let page = PageResponse::from_fetched(items, 3, |n| format!("cursor-{n}"));
+        let cursor = page.next_cursor.clone().expect("sentinel row yields a cursor");
+        assert_eq!(cursor, "cursor-3");
+
+        let v = validate_pagination(params_with_cursor(Some(3), Some(cursor.clone()))).unwrap();
+        assert_eq!(v.cursor.as_deref(), Some(cursor.as_str()));
+        assert_eq!(v.limit, 3);
+        assert_eq!(v.fetch_limit(), 4);
+    }
+
+    #[test]
+    fn cursor_round_trips_through_paginated_response_and_query() {
+        let items: Vec<u64> = (1..=6).collect();
+        let page = PaginatedResponse::from_fetched(items, 5, |n| format!("id_{n}"));
+        let cursor = page.next_cursor.clone().expect("sentinel row yields a cursor");
+        assert_eq!(cursor, "id_5");
+
+        let q = PaginationQuery { limit: Some(5), cursor: Some(cursor.clone()) };
+        let v = q.to_validated();
+        assert_eq!(v.cursor.as_deref(), Some(cursor.as_str()));
+        assert_eq!(v.limit, 5);
+        assert_eq!(v.offset, 0);
+    }
+
+    #[test]
+    fn cursor_round_trips_at_maximum_length() {
+        let cursor = "a".repeat(MAX_CURSOR_LEN);
+        let v = validate_pagination(params_with_cursor(None, Some(cursor.clone()))).unwrap();
+        assert_eq!(v.cursor.as_deref(), Some(cursor.as_str()));
+    }
+
+    // ── Page-size clamping to documented min/max ─────────────────────────────
+
+    #[test]
+    fn clamped_limit_bounds_match_documented_min_and_max() {
+        assert_eq!(ValidatedPagination::clamped_limit(None), DEFAULT_LIMIT);
+        assert_eq!(ValidatedPagination::clamped_limit(Some(0)), 1);
+        assert_eq!(ValidatedPagination::clamped_limit(Some(1)), 1);
+        assert_eq!(ValidatedPagination::clamped_limit(Some(MAX_PAGE_LIMIT)), MAX_PAGE_LIMIT);
+        assert_eq!(ValidatedPagination::clamped_limit(Some(MAX_PAGE_LIMIT + 1)), MAX_PAGE_LIMIT);
+    }
+
+    #[test]
+    fn query_limit_clamps_to_documented_bounds() {
+        assert_eq!(PaginationQuery { limit: Some(0), cursor: None }.limit(), 1);
+        assert_eq!(PaginationQuery { limit: Some(-5), cursor: None }.limit(), 1);
+        assert_eq!(
+            PaginationQuery { limit: Some(MAX_PAGE_LIMIT as i64 + 1), cursor: None }.limit(),
+            MAX_PAGE_LIMIT as i64
+        );
+        assert_eq!(
+            PaginationQuery { limit: Some(MAX_PAGE_LIMIT as i64), cursor: None }.limit(),
+            MAX_PAGE_LIMIT as i64
+        );
+    }
+
+    #[test]
+    fn validate_pagination_rejects_out_of_bounds_limits() {
+        assert_eq!(validate_pagination(params(Some(0))).unwrap_err().error, "invalid_limit");
+        assert_eq!(
+            validate_pagination(params(Some(MAX_PAGE_LIMIT + 1))).unwrap_err().error,
+            "limit_exceeded"
+        );
+        assert_eq!(validate_pagination(params(Some(1))).unwrap().limit, 1);
+        assert_eq!(validate_pagination(params(Some(MAX_PAGE_LIMIT))).unwrap().limit, MAX_PAGE_LIMIT);
+    }
+
+    // ── Malformed / tampered cursor handling ─────────────────────────────────
+
+    #[test]
+    fn malformed_cursors_are_rejected() {
+        for bad in [
+            String::new(),
+            "a+b".to_string(),
+            "a/b".to_string(),
+            "abc=".to_string(),
+            "abc==".to_string(),
+            "caf\u{e9}".to_string(),
+            "cursor with space".to_string(),
+            "cursor\nnewline".to_string(),
+            "cursor\x00null".to_string(),
+            "<script>alert(1)</script>".to_string(),
+            "a".repeat(MAX_CURSOR_LEN + 1),
+        ] {
+            let err = validate_pagination(params_with_cursor(None, Some(bad.clone()))).unwrap_err();
+            assert_eq!(err.error, "invalid_cursor", "cursor {bad:?} must be rejected");
+            assert_eq!(err.max_limit, MAX_PAGE_LIMIT);
+        }
+    }
+
+    #[test]
+    fn tampered_cursor_is_rejected_while_valid_alphabet_is_accepted() {
+        let tampered = "dGVzdA==\u{0}";
+        assert_eq!(
+            validate_pagination(params_with_cursor(None, Some(tampered.to_string())))
+                .unwrap_err()
+                .error,
+            "invalid_cursor"
+        );
+        let valid = "dGVzdC1jdXJzb3I";
+        assert_eq!(
+            validate_pagination(params_with_cursor(None, Some(valid.to_string())))
+                .unwrap()
+                .cursor
+                .as_deref(),
+            Some(valid)
+        );
     }
 }

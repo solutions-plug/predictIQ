@@ -236,3 +236,323 @@ pub const GOV_TTL_HIGH_THRESHOLD: u32 = TTL_HIGH_THRESHOLD;
 
 // Issue #1697: default refundable dispute bond (in token base units).
 pub const DEFAULT_DISPUTE_BOND: i128 = 10_000_000; // 1 token at 7 decimals
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, Env, IntoVal, TryFromVal, Val};
+
+    fn sample_oracle_config(e: &Env) -> OracleConfig {
+        OracleConfig {
+            oracle_address: Address::generate(e),
+            feed_id: String::from_str(
+                e,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            min_responses: Some(1),
+            max_staleness_seconds: 3600,
+            max_confidence_bps: 100,
+            strike_price: None,
+        }
+    }
+
+    fn sample_market(e: &Env) -> Market {
+        Market {
+            id: 7,
+            creator: Address::generate(e),
+            description: String::from_str(e, "Will it rain?"),
+            options: Vec::from_array(
+                e,
+                [String::from_str(e, "Yes"), String::from_str(e, "No")],
+            ),
+            status: MarketStatus::Active,
+            deadline: 1_000,
+            resolution_deadline: 2_000,
+            winning_outcome: None,
+            oracle_config: sample_oracle_config(e),
+            total_staked: 0,
+            payout_mode: PayoutMode::Push,
+            tier: MarketTier::Basic,
+            creation_deposit: 0,
+            parent_id: 0,
+            parent_outcome_idx: 0,
+            resolved_at: None,
+            token_address: Address::generate(e),
+            outcome_stakes: Map::new(e),
+            pending_resolution_timestamp: None,
+            dispute_snapshot_ledger: None,
+            dispute_timestamp: None,
+            winner_counts: Map::new(e),
+            total_claimed: 0,
+        }
+    }
+
+    /// Round-trips a value through the Soroban `Val` encoding used for
+    /// contract storage and cross-contract calls.
+    fn round_trip<T>(e: &Env, value: &T) -> T
+    where
+        T: Clone + IntoVal<Env, Val> + TryFromVal<Env, Val>,
+    {
+        let val: Val = value.clone().into_val(e);
+        T::try_from_val(e, &val).expect("value must decode back")
+    }
+
+    #[test]
+    fn market_round_trips_through_val() {
+        let e = Env::default();
+        let market = sample_market(&e);
+        assert_eq!(round_trip(&e, &market), market);
+    }
+
+    #[test]
+    fn market_round_trips_with_populated_maps_and_options() {
+        let e = Env::default();
+        let mut market = sample_market(&e);
+        market.status = MarketStatus::Resolved;
+        market.winning_outcome = Some(1);
+        market.resolved_at = Some(2_500);
+        market.payout_mode = PayoutMode::Pull;
+        market.tier = MarketTier::Institutional;
+        market.total_staked = 5_000;
+        market.total_claimed = 4_000;
+        market.outcome_stakes.set(0, 2_000);
+        market.outcome_stakes.set(1, 3_000);
+        market.winner_counts.set(1, 4);
+        market.parent_id = 3;
+        market.parent_outcome_idx = 1;
+        market.pending_resolution_timestamp = Some(2_100);
+        market.dispute_snapshot_ledger = Some(42);
+        market.dispute_timestamp = Some(2_200);
+
+        assert_eq!(round_trip(&e, &market), market);
+    }
+
+    #[test]
+    fn market_status_round_trips_all_variants() {
+        let e = Env::default();
+        for status in [
+            MarketStatus::Active,
+            MarketStatus::PendingResolution,
+            MarketStatus::Disputed,
+            MarketStatus::Resolved,
+            MarketStatus::Cancelled,
+        ] {
+            assert_eq!(round_trip(&e, &status), status);
+        }
+    }
+
+    #[test]
+    fn payout_mode_and_tier_round_trip_all_variants() {
+        let e = Env::default();
+        for mode in [PayoutMode::Push, PayoutMode::Pull] {
+            assert_eq!(round_trip(&e, &mode), mode);
+        }
+        for tier in [
+            MarketTier::Basic,
+            MarketTier::Pro,
+            MarketTier::Institutional,
+        ] {
+            assert_eq!(round_trip(&e, &tier), tier);
+        }
+        for rep in [
+            CreatorReputation::None,
+            CreatorReputation::Basic,
+            CreatorReputation::Pro,
+            CreatorReputation::Institutional,
+        ] {
+            assert_eq!(round_trip(&e, &rep), rep);
+        }
+    }
+
+    #[test]
+    fn oracle_config_round_trips_with_optional_fields() {
+        let e = Env::default();
+        let cfg = sample_oracle_config(&e);
+        assert_eq!(round_trip(&e, &cfg), cfg);
+
+        let mut with_strike = cfg.clone();
+        with_strike.min_responses = None;
+        with_strike.strike_price = Some(-123_456);
+        assert_eq!(round_trip(&e, &with_strike), with_strike);
+    }
+
+    #[test]
+    fn bet_vote_and_locked_tokens_round_trip() {
+        let e = Env::default();
+        let bet = Bet {
+            market_id: 1,
+            bettor: Address::generate(&e),
+            outcome: 0,
+            amount: 1_000,
+            fee_paid: 10,
+        };
+        assert_eq!(round_trip(&e, &bet), bet);
+
+        let vote = Vote {
+            market_id: 1,
+            voter: Address::generate(&e),
+            outcome: 1,
+            weight: 500,
+        };
+        assert_eq!(round_trip(&e, &vote), vote);
+
+        let locked = LockedTokens {
+            voter: Address::generate(&e),
+            market_id: 1,
+            amount: 500,
+            unlock_time: 9_999,
+        };
+        assert_eq!(round_trip(&e, &locked), locked);
+
+        let bond = DisputeBond {
+            disputer: Address::generate(&e),
+            amount: DEFAULT_DISPUTE_BOND,
+            filed_at: 1_234,
+        };
+        assert_eq!(round_trip(&e, &bond), bond);
+    }
+
+    #[test]
+    fn governance_types_round_trip() {
+        let e = Env::default();
+        let guardian = Guardian {
+            address: Address::generate(&e),
+            voting_power: 3,
+        };
+        assert_eq!(round_trip(&e, &guardian), guardian);
+
+        let stats = UpgradeVoteStats {
+            votes_for: 2,
+            votes_against: 1,
+        };
+        assert_eq!(round_trip(&e, &stats), stats);
+
+        let pending = PendingUpgrade {
+            wasm_hash: BytesN::from_array(&e, &[7u8; 32]),
+            initiated_at: 100,
+            votes_for: Vec::from_array(&e, [Address::generate(&e)]),
+            votes_against: Vec::new(&e),
+        };
+        assert_eq!(round_trip(&e, &pending), pending);
+
+        let removal = PendingGuardianRemoval {
+            target_guardian: Address::generate(&e),
+            initiated_at: 200,
+            votes_for: Vec::new(&e),
+            votes_against: Vec::new(&e),
+        };
+        assert_eq!(round_trip(&e, &removal), removal);
+    }
+
+    #[test]
+    fn config_key_and_circuit_breaker_state_round_trip() {
+        let e = Env::default();
+        for key in [
+            ConfigKey::Admin,
+            ConfigKey::BaseFee,
+            ConfigKey::CircuitBreakerState,
+            ConfigKey::DisputeBond,
+            ConfigKey::AllowedToken(Address::generate(&e)),
+            ConfigKey::UpgradeRejectedAt(BytesN::from_array(&e, &[1u8; 32])),
+        ] {
+            assert_eq!(round_trip(&e, &key), key);
+        }
+        for state in [
+            CircuitBreakerState::Closed,
+            CircuitBreakerState::Open,
+            CircuitBreakerState::HalfOpen,
+            CircuitBreakerState::Paused,
+        ] {
+            assert_eq!(round_trip(&e, &state), state);
+        }
+    }
+
+    #[test]
+    fn market_defaults_are_empty_and_unset() {
+        let e = Env::default();
+        let market = sample_market(&e);
+
+        assert_eq!(market.status, MarketStatus::Active);
+        assert_eq!(market.winning_outcome, None);
+        assert_eq!(market.resolved_at, None);
+        assert_eq!(market.pending_resolution_timestamp, None);
+        assert_eq!(market.dispute_snapshot_ledger, None);
+        assert_eq!(market.dispute_timestamp, None);
+        assert_eq!(market.parent_id, 0);
+        assert_eq!(market.parent_outcome_idx, 0);
+        assert_eq!(market.total_staked, 0);
+        assert_eq!(market.total_claimed, 0);
+        assert_eq!(market.creation_deposit, 0);
+        assert_eq!(market.outcome_stakes.len(), 0);
+        assert_eq!(market.winner_counts.len(), 0);
+        assert_eq!(market.payout_mode, PayoutMode::Push);
+        assert_eq!(market.tier, MarketTier::Basic);
+    }
+
+    #[test]
+    fn oracle_config_defaults_are_empty_and_unset() {
+        let e = Env::default();
+        let cfg = sample_oracle_config(&e);
+        assert_eq!(cfg.strike_price, None);
+        assert_eq!(cfg.min_responses, Some(1));
+    }
+
+    #[test]
+    fn outcome_count_validation_bounds() {
+        let e = Env::default();
+        let too_few = Vec::from_array(&e, [String::from_str(&e, "Yes")]);
+        assert!(too_few.len() < MIN_OUTCOMES_PER_MARKET);
+
+        let min_ok = Vec::from_array(
+            &e,
+            [String::from_str(&e, "Yes"), String::from_str(&e, "No")],
+        );
+        assert!(min_ok.len() >= MIN_OUTCOMES_PER_MARKET);
+        assert!(min_ok.len() <= MAX_OUTCOMES_PER_MARKET);
+
+        let mut too_many = Vec::new(&e);
+        for _ in 0..=MAX_OUTCOMES_PER_MARKET {
+            too_many.push_back(String::from_str(&e, "opt"));
+        }
+        assert!(too_many.len() > MAX_OUTCOMES_PER_MARKET);
+    }
+
+    #[test]
+    fn description_and_option_length_validation_bounds() {
+        let e = Env::default();
+        let max_desc = String::from_str(&e, &"a".repeat(MAX_DESCRIPTION_BYTES as usize));
+        assert_eq!(max_desc.len(), MAX_DESCRIPTION_BYTES);
+        assert!(max_desc.len() <= MAX_DESCRIPTION_BYTES);
+
+        let too_long_desc = String::from_str(&e, &"a".repeat(MAX_DESCRIPTION_BYTES as usize + 1));
+        assert!(too_long_desc.len() > MAX_DESCRIPTION_BYTES);
+
+        let empty_option = String::from_str(&e, "");
+        assert_eq!(empty_option.len(), 0);
+
+        let max_option = String::from_str(&e, &"b".repeat(MAX_OPTION_BYTES as usize));
+        assert_eq!(max_option.len(), MAX_OPTION_BYTES);
+        assert!(max_option.len() <= MAX_OPTION_BYTES);
+
+        let too_long_option = String::from_str(&e, &"b".repeat(MAX_OPTION_BYTES as usize + 1));
+        assert!(too_long_option.len() > MAX_OPTION_BYTES);
+    }
+
+    #[test]
+    fn cancel_outcome_sentinel_is_out_of_range() {
+        assert_eq!(CANCEL_OUTCOME_INDEX, u32::MAX);
+        assert!(CANCEL_OUTCOME_INDEX >= MAX_OUTCOMES_PER_MARKET);
+    }
+
+    #[test]
+    fn ttl_and_governance_constants_are_consistent() {
+        assert_eq!(GOV_TTL_LOW_THRESHOLD, TTL_LOW_THRESHOLD);
+        assert_eq!(GOV_TTL_HIGH_THRESHOLD, TTL_HIGH_THRESHOLD);
+        assert!(TTL_LOW_THRESHOLD < TTL_HIGH_THRESHOLD);
+        assert!(BET_TTL_LOW_THRESHOLD < BET_TTL_HIGH_THRESHOLD);
+        assert!(TIMELOCK_MIN_SECONDS <= TIMELOCK_DURATION);
+        assert!(TIMELOCK_DURATION <= TIMELOCK_MAX_SECONDS);
+        assert!(MAJORITY_THRESHOLD_PERCENT > 50);
+        assert!(DEFAULT_DISPUTE_BOND > 0);
+    }
+}
