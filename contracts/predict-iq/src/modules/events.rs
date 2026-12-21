@@ -336,6 +336,84 @@ pub fn emit_upgrade_voted(e: &Env, voter: Address, vote_for: bool) {
     );
 }
 
+/// Issue #1846: Emit AdminTransferProposed event.
+///
+/// Published when the current admin proposes a transfer of admin authority to
+/// a new address. The transfer is not effective until the new admin accepts.
+///
+/// Indexer schema:
+///   topics: [adm_prop, admin: Address, new_admin: Address]
+///   data:   (version: u32,)
+pub fn emit_admin_transfer_proposed(e: &Env, admin: Address, new_admin: Address) {
+    e.events().publish(
+        (symbol_short!("adm_prop"), admin, new_admin),
+        (EVENT_VERSION,),
+    );
+}
+
+/// Issue #1846: Emit AdminTransferred event.
+///
+/// Published when admin authority is actually transferred (proposal accepted).
+///
+/// Indexer schema:
+///   topics: [adm_xfer, old_admin: Address, new_admin: Address]
+///   data:   (version: u32,)
+pub fn emit_admin_transferred(e: &Env, old_admin: Address, new_admin: Address) {
+    e.events().publish(
+        (symbol_short!("adm_xfer"), old_admin, new_admin),
+        (EVENT_VERSION,),
+    );
+}
+
+/// Issue #1846: Emit GuardianSet event.
+///
+/// Published when the admin sets (or replaces) the guardian address.
+///
+/// Indexer schema:
+///   topics: [guard_set, admin: Address, guardian: Address]
+///   data:   (version: u32,)
+pub fn emit_guardian_set(e: &Env, admin: Address, guardian: Address) {
+    e.events().publish(
+        (symbol_short!("guard_set"), admin, guardian),
+        (EVENT_VERSION,),
+    );
+}
+
+/// Issue #1846: Emit GuardianCleared event.
+///
+/// Published when the admin clears the guardian address.
+///
+/// Indexer schema:
+///   topics: [guard_clr, admin: Address]
+///   data:   (version: u32,)
+pub fn emit_guardian_cleared(e: &Env, admin: Address) {
+    e.events().publish((symbol_short!("guard_clr"), admin), (EVENT_VERSION,));
+}
+
+/// Issue #1846: Emit ContractPaused event.
+///
+/// Published when the contract is paused by an authorized caller.
+///
+/// Indexer schema:
+///   topics: [paused, caller: Address]
+///   data:   (version: u32,)
+pub fn emit_contract_paused(e: &Env, caller: Address) {
+    e.events()
+        .publish((symbol_short!("paused"), caller), (EVENT_VERSION,));
+}
+
+/// Issue #1846: Emit ContractUnpaused event.
+///
+/// Published when the contract is unpaused by an authorized caller.
+///
+/// Indexer schema:
+///   topics: [unpaused, caller: Address]
+///   data:   (version: u32,)
+pub fn emit_contract_unpaused(e: &Env, caller: Address) {
+    e.events()
+        .publish((symbol_short!("unpaused"), caller), (EVENT_VERSION,));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +728,126 @@ mod tests {
     }
 
     #[test]
+    fn admin_transfer_proposed_payload_shape() {
+        let e = Env::default();
+        let admin = Address::generate(&e);
+        let new_admin = Address::generate(&e);
+        emit_admin_transfer_proposed(&e, admin.clone(), new_admin.clone());
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("adm_prop"));
+        assert_eq!(topics.len(), 3);
+        assert_eq!(topics.get(1).unwrap(), admin.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), new_admin.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
+    fn admin_transferred_payload_shape() {
+        let e = Env::default();
+        let old_admin = Address::generate(&e);
+        let new_admin = Address::generate(&e);
+        emit_admin_transferred(&e, old_admin.clone(), new_admin.clone());
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("adm_xfer"));
+        assert_eq!(topics.len(), 3);
+        assert_eq!(topics.get(1).unwrap(), old_admin.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), new_admin.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
+    fn guardian_set_payload_shape() {
+        let e = Env::default();
+        let admin = Address::generate(&e);
+        let guardian = Address::generate(&e);
+        emit_guardian_set(&e, admin.clone(), guardian.clone());
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("guard_set"));
+        assert_eq!(topics.len(), 3);
+        assert_eq!(topics.get(1).unwrap(), admin.into_val(&e));
+        assert_eq!(topics.get(2).unwrap(), guardian.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
+    fn guardian_cleared_payload_shape() {
+        let e = Env::default();
+        let admin = Address::generate(&e);
+        emit_guardian_cleared(&e, admin.clone());
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("guard_clr"));
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics.get(1).unwrap(), admin.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
+    fn contract_paused_payload_shape() {
+        let e = Env::default();
+        let caller = Address::generate(&e);
+        emit_contract_paused(&e, caller.clone());
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("paused"));
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics.get(1).unwrap(), caller.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
+    fn contract_unpaused_payload_shape() {
+        let e = Env::default();
+        let caller = Address::generate(&e);
+        emit_contract_unpaused(&e, caller.clone());
+
+        let events = emitted(&e);
+        assert_eq!(events.len(), 1);
+        let (topics, data) = events.get(0).unwrap();
+        assert_eq!(topic0(&e, &topics), symbol_short!("unpaused"));
+        assert_eq!(topics.len(), 2);
+        assert_eq!(topics.get(1).unwrap(), caller.into_val(&e));
+        assert_eq!(
+            data,
+            (EVENT_VERSION,).into_val(&e),
+            "data must be (version,) only"
+        );
+    }
+
+    #[test]
     fn events_are_emitted_in_call_order() {
         let e = Env::default();
         let creator = Address::generate(&e);
@@ -724,9 +922,15 @@ mod tests {
         emit_market_pruned(&e, 1, 1);
         emit_upgrade_initiated(&e, addr.clone(), soroban_sdk::BytesN::from_array(&e, &[0u8; 32]));
         emit_upgrade_voted(&e, addr.clone(), false);
+        emit_admin_transfer_proposed(&e, addr.clone(), addr.clone());
+        emit_admin_transferred(&e, addr.clone(), addr.clone());
+        emit_guardian_set(&e, addr.clone(), addr.clone());
+        emit_guardian_cleared(&e, addr.clone());
+        emit_contract_paused(&e, addr.clone());
+        emit_contract_unpaused(&e, addr.clone());
 
         let events = emitted(&e);
-        assert_eq!(events.len(), 26, "every emitter must publish exactly one event");
+        assert_eq!(events.len(), 32, "every emitter must publish exactly one event");
         for i in 0..events.len() {
             let (topics, data) = events.get(i).unwrap();
             let name = topic0(&e, &topics);

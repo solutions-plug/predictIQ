@@ -1,14 +1,45 @@
 #![cfg(test)]
 use super::admin::*;
 use crate::errors::ErrorCode;
+use crate::modules::events::{
+    AdminTransferAccepted, AdminTransferCancelled, AdminTransferProposed, GuardianCleared,
+    GuardianSet, Paused, Unpaused,
+};
 use crate::{PredictIQ, PredictIQClient};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use soroban_sdk::{testutils::Address as _, Address, Env, IntoVal, Symbol, Val, Vec};
 
 fn setup() -> (Env, Address) {
     let e = Env::default();
     e.mock_all_auths();
     let contract_id = e.register_contract(None, PredictIQ);
     (e, contract_id)
+}
+
+/// Returns the most recently emitted event as `(topics, data)`.
+fn last_event(e: &Env) -> (Vec<Val>, Val) {
+    let events = e.events().all();
+    let (_, topics, data) = events.last().expect("expected at least one emitted event");
+    (topics, data)
+}
+
+/// Asserts that the most recently emitted event has the given topic symbols
+/// (optionally followed by topic addresses) and the given data payload.
+fn assert_last_event<T: IntoVal<Env, Val>>(
+    e: &Env,
+    expected_topics: Vec<Val>,
+    expected_data: T,
+) {
+    let (topics, data) = last_event(e);
+    assert_eq!(topics, expected_topics);
+    assert_eq!(data, expected_data.into_val(e));
+}
+
+fn topics2(e: &Env, t0: &str, t1: &str) -> Vec<Val> {
+    (Symbol::new(e, t0), Symbol::new(e, t1)).into_val(e)
+}
+
+fn topics3(e: &Env, t0: &str, t1: &str, t2: &str) -> Vec<Val> {
+    (Symbol::new(e, t0), Symbol::new(e, t1), Symbol::new(e, t2)).into_val(e)
 }
 
 #[test]
@@ -498,5 +529,158 @@ fn test_cancel_admin_transfer_rejects_unauthorized_caller() {
 
         let result = cancel_admin_transfer(&e);
         assert_eq!(result, Err(ErrorCode::NotAuthorized));
+    });
+}
+
+// --- Governance events (issue #1846) ---
+//
+// Every privileged mutation must publish a distinct, documented event so that
+// indexers and off-chain monitors can observe governance changes from the
+// chain alone.
+
+#[test]
+fn test_propose_admin_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let new_admin = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        propose_admin(&e, new_admin.clone()).unwrap();
+
+        assert_last_event(
+            &e,
+            topics2(&e, "admin", "proposed"),
+            AdminTransferProposed {
+                current_admin: admin.clone(),
+                proposed_admin: new_admin.clone(),
+            },
+        );
+    });
+}
+
+#[test]
+fn test_accept_admin_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let new_admin = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        propose_admin(&e, new_admin.clone()).unwrap();
+        accept_admin(&e, new_admin.clone()).unwrap();
+
+        assert_last_event(
+            &e,
+            topics2(&e, "admin", "accepted"),
+            AdminTransferAccepted {
+                previous_admin: admin.clone(),
+                new_admin: new_admin.clone(),
+            },
+        );
+    });
+}
+
+#[test]
+fn test_cancel_admin_transfer_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let new_admin = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        propose_admin(&e, new_admin.clone()).unwrap();
+        cancel_admin_transfer(&e).unwrap();
+
+        assert_last_event(
+            &e,
+            topics2(&e, "admin", "cancelled"),
+            AdminTransferCancelled {
+                current_admin: admin.clone(),
+                proposed_admin: new_admin.clone(),
+            },
+        );
+    });
+}
+
+#[test]
+fn test_set_guardian_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+
+        assert_last_event(
+            &e,
+            topics2(&e, "guardian", "set"),
+            GuardianSet {
+                admin: admin.clone(),
+                guardian: guardian.clone(),
+            },
+        );
+    });
+}
+
+#[test]
+fn test_clear_guardian_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+    let guardian = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        set_guardian(&e, guardian.clone()).unwrap();
+        clear_guardian(&e).unwrap();
+
+        assert_last_event(
+            &e,
+            topics2(&e, "guardian", "cleared"),
+            GuardianCleared {
+                admin: admin.clone(),
+                previous_guardian: guardian.clone(),
+            },
+        );
+    });
+}
+
+#[test]
+fn test_pause_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        crate::modules::circuit_breaker::pause_as(&e, admin.clone()).unwrap();
+
+        assert_last_event(
+            &e,
+            topics3(&e, "circuit", "breaker", "paused"),
+            Paused {
+                caller: admin.clone(),
+            },
+        );
+    });
+}
+
+#[test]
+fn test_unpause_emits_event() {
+    let (e, contract_id) = setup();
+    let admin = Address::generate(&e);
+
+    e.as_contract(&contract_id, || {
+        set_admin(&e, admin.clone());
+        crate::modules::circuit_breaker::pause_as(&e, admin.clone()).unwrap();
+        crate::modules::circuit_breaker::unpause_as(&e, admin.clone()).unwrap();
+
+        assert_last_event(
+            &e,
+            topics3(&e, "circuit", "breaker", "unpaused"),
+            Unpaused {
+                caller: admin.clone(),
+            },
+        );
     });
 }

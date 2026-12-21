@@ -251,6 +251,9 @@ pub enum ErrorCode {
     /// A guardian's voting power is zero or above the per-entry maximum.
     InvalidVotingPower = 208,
 
+    /// The sum of guardian voting powers overflowed the allowed numeric range.
+    GuardianPowerOverflow = 213,
+
     /// The voting deadline for the pending upgrade proposal has passed; votes are no longer accepted.
     UpgradeVotingDeadlinePassed = 209,
 
@@ -353,6 +356,7 @@ mod tests {
         (ErrorCode::UpgradeCancelled, 210, "The pending upgrade proposal has been cancelled and can no longer be voted on or executed."),
         (ErrorCode::UpgradeNotPending, 211, "No upgrade proposal is pending; cancellation or voting cannot proceed."),
         (ErrorCode::InsufficientOutcomes, 212, "The market must define at least two outcomes."),
+        (ErrorCode::GuardianPowerOverflow, 213, "The sum of guardian voting powers overflowed the allowed numeric range."),
     ];
 
     #[test]
@@ -476,6 +480,7 @@ mod tests {
             (210, "UpgradeCancelled"),
             (211, "UpgradeNotPending"),
             (212, "InsufficientOutcomes"),
+            (213, "GuardianPowerOverflow"),
         ];
         assert_eq!(ALL.len(), expected.len());
         for ((variant, code, _), (exp_code, exp_name)) in ALL.iter().zip(expected.iter()) {
