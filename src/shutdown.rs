@@ -378,4 +378,232 @@ mod tests {
         assert!(!accepting.load(Ordering::SeqCst));
         assert_eq!(dispatched_after_drain.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_is_idempotent() {
+        let coordinator = ShutdownCoordinator::new();
+        assert!(!coordinator.is_shutdown());
+
+        coordinator.shutdown();
+        assert!(coordinator.is_shutdown());
+
+        // Repeated shutdown requests must not panic or change state.
+        coordinator.shutdown();
+        coordinator.shutdown();
+        assert!(coordinator.is_shutdown());
+
+        // A waiter created after shutdown returns immediately.
+        let mut waiter = coordinator.clone();
+        waiter.wait().await;
+        assert!(waiter.is_shutdown());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_returns_immediately_when_already_signalled() {
+        let coordinator = ShutdownCoordinator::new();
+        coordinator.shutdown();
+
+        let mut waiter = coordinator.clone();
+        // Must not hang even though no further signal will arrive.
+        tokio::time::timeout(Duration::from_secs(1), waiter.wait())
+            .await
+            .expect("wait should resolve immediately when already signalled");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_resolves_once_shutdown_is_requested() {
+        let coordinator = ShutdownCoordinator::new();
+        let mut waiter = coordinator.clone();
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let signaller = coordinator.clone();
+        let handle = tokio::spawn(async move {
+            let _ = rx.await;
+            signaller.shutdown();
+        });
+
+        let wait_handle = tokio::spawn(async move {
+            waiter.wait().await;
+            waiter.is_shutdown()
+        });
+
+        // Release the signaller; the waiter should observe shutdown.
+        tx.send(()).unwrap();
+        handle.await.unwrap();
+        assert!(wait_handle.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_ordering_is_enforced_with_async_phases() {
+        let coordinator = ShutdownCoordinator::new();
+        let mut shutdown = GracefulShutdown::new(coordinator.clone());
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let (stop_started_tx, stop_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let stop_events = events.clone();
+        let drain_events = events.clone();
+
+        let run_handle = tokio::spawn(async move {
+            shutdown
+                .run(
+                    move || async move {
+                        stop_events.lock().unwrap().push("stop_accepting:start");
+                        let _ = stop_started_tx.send(());
+                        // Yield to let the drain future be polled only after
+                        // stop_accepting completes.
+                        tokio::task::yield_now().await;
+                        stop_events.lock().unwrap().push("stop_accepting:end");
+                    },
+                    move || async move {
+                        drain_events.lock().unwrap().push("drain_workers:start");
+                        let _ = drain_started_tx.send(());
+                        tokio::task::yield_now().await;
+                        drain_events.lock().unwrap().push("drain_workers:end");
+                    },
+                )
+                .await;
+            shutdown.phase()
+        });
+
+        stop_started_rx.await.unwrap();
+        // Drain must not have started while stop_accepting is still running.
+        assert!(drain_started_rx.await.is_ok());
+
+        let final_phase = run_handle.await.unwrap();
+        assert_eq!(final_phase, ShutdownPhase::Complete);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "stop_accepting:start",
+                "stop_accepting:end",
+                "drain_workers:start",
+                "drain_workers:end",
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_requested_while_worker_is_restarting() {
+        let coordinator = ShutdownCoordinator::new();
+        let crashes = Arc::new(AtomicU64::new(0));
+        let supervisor = WorkerSupervisor::with_max_restarts(3, crashes.clone());
+
+        let (restarting_tx, restarting_rx) = tokio::sync::oneshot::channel::<()>();
+        let restarting_tx = Arc::new(std::sync::Mutex::new(Some(restarting_tx)));
+
+        let mut calls = 0u32;
+        let restarting_tx_for_worker = restarting_tx.clone();
+        let supervise_handle = tokio::spawn(async move {
+            supervisor
+                .supervise(|| {
+                    calls += 1;
+                    let current = calls;
+                    let tx = restarting_tx_for_worker
+                        .lock()
+                        .unwrap()
+                        .take();
+                    async move {
+                        if current == 1 {
+                            // Signal that the worker has crashed and the
+                            // supervisor is about to enter its backoff sleep.
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                            Err::<(), ()>(())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                })
+                .await
+        });
+
+        // Wait until the first crash has been observed.
+        restarting_rx.await.unwrap();
+
+        // Request shutdown while the supervisor is in its backoff sleep.
+        coordinator.shutdown();
+        assert!(coordinator.is_shutdown());
+
+        // Advance the paused clock past the backoff so the restart proceeds.
+        tokio::time::advance(email_worker_backoff(0)).await;
+
+        let outcome = supervise_handle.await.unwrap();
+        assert_eq!(outcome, SupervisorOutcome::Recovered { attempts: 1 });
+        assert_eq!(crashes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_restart_does_not_skip_drain_ordering() {
+        let coordinator = ShutdownCoordinator::new();
+        let mut shutdown = GracefulShutdown::new(coordinator.clone());
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let crashes = Arc::new(AtomicU64::new(0));
+        let supervisor = WorkerSupervisor::with_max_restarts(2, crashes.clone());
+
+        let (crashed_tx, crashed_rx) = tokio::sync::oneshot::channel::<()>();
+        let crashed_tx = Arc::new(std::sync::Mutex::new(Some(crashed_tx)));
+
+        let mut calls = 0u32;
+        let crashed_tx_for_worker = crashed_tx.clone();
+        let supervise_handle = tokio::spawn(async move {
+            supervisor
+                .supervise(|| {
+                    calls += 1;
+                    let current = calls;
+                    let tx = crashed_tx_for_worker.lock().unwrap().take();
+                    async move {
+                        if current == 1 {
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                            Err::<(), ()>(())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                })
+                .await
+        });
+
+        crashed_rx.await.unwrap();
+
+        // Signal shutdown while the worker is in backoff.
+        let signaller = coordinator.clone();
+        let signal_handle = tokio::spawn(async move {
+            signaller.shutdown();
+        });
+        shutdown.signal_future().await;
+        signal_handle.await.unwrap();
+
+        // Signal future must not have drained anything.
+        assert_eq!(shutdown.phase(), ShutdownPhase::Running);
+
+        let stop_events = events.clone();
+        let drain_events = events.clone();
+        shutdown
+            .run(
+                move || async move {
+                    stop_events.lock().unwrap().push("stop_accepting");
+                },
+                move || async move {
+                    drain_events.lock().unwrap().push("drain_workers");
+                },
+            )
+            .await;
+
+        // Advance the paused clock so the in-flight restart completes.
+        tokio::time::advance(email_worker_backoff(0)).await;
+        let outcome = supervise_handle.await.unwrap();
+
+        assert_eq!(outcome, SupervisorOutcome::Recovered { attempts: 1 });
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["stop_accepting", "drain_workers"]
+        );
+        assert_eq!(shutdown.phase(), ShutdownPhase::Complete);
+    }
 }
