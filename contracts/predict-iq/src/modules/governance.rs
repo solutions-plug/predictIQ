@@ -495,10 +495,14 @@ fn is_power_majority_met(e: &Env, eligible: &Vec<Guardian>, votes: &Vec<Address>
         return false;
     }
 
-    // Sum total voting power across all eligible guardians
+    // Sum total voting power across all eligible guardians using checked
+    // arithmetic so a malformed set can never panic on overflow.
     let mut total_power: u32 = 0;
     for i in 0..eligible.len() {
-        total_power += eligible.get(i).unwrap().voting_power;
+        let Some(next) = total_power.checked_add(eligible.get(i).unwrap().voting_power) else {
+            return false;
+        };
+        total_power = next;
     }
 
     if total_power == 0 {
@@ -512,15 +516,19 @@ fn is_power_majority_met(e: &Env, eligible: &Vec<Guardian>, votes: &Vec<Address>
         for j in 0..eligible.len() {
             let g = eligible.get(j).unwrap();
             if g.address == voter {
-                power_for += g.voting_power;
+                let Some(next) = power_for.checked_add(g.voting_power) else {
+                    return false;
+                };
+                power_for = next;
                 break;
             }
         }
     }
 
-    // Calculate percentage: (power_for / total_power) * 100
-    let percentage = (power_for * 100) / total_power;
-    percentage >= MAJORITY_THRESHOLD_PERCENT
+    // Calculate percentage: (power_for / total_power) * 100, widening to u64
+    // so the multiplication cannot overflow.
+    let percentage = ((power_for as u64) * 100) / (total_power as u64);
+    percentage >= MAJORITY_THRESHOLD_PERCENT as u64
 }
 
 /// Check if majority vote threshold has been met for the pending upgrade.
@@ -628,10 +636,14 @@ pub fn emergency_pause(e: &Env, voter: Address) -> Result<(), ErrorCode> {
     let mut total_power: u32 = 0;
     let mut power_for: u32 = 0;
     for g in guardians.iter() {
-        total_power += g.voting_power;
+        total_power = total_power
+            .checked_add(g.voting_power)
+            .ok_or(ErrorCode::ArithmeticOverflow)?;
         for v in votes.iter() {
             if v == g.address {
-                power_for += g.voting_power;
+                power_for = power_for
+                    .checked_add(g.voting_power)
+                    .ok_or(ErrorCode::ArithmeticOverflow)?;
                 break;
             }
         }
@@ -807,6 +819,125 @@ mod tests {
             // 70 / 100 >= 2/3 -> paused.
             emergency_pause(&e, g2.address.clone()).unwrap();
             assert_eq!(circuit_breaker::get_state(&e), CircuitBreakerState::Paused);
+        });
+    }
+
+    #[test]
+    fn test_validate_guardian_set_rejects_duplicate_addresses() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let addr = Address::generate(&e);
+            let g1 = Guardian {
+                address: addr.clone(),
+                voting_power: 10,
+            };
+            let g2 = Guardian {
+                address: addr,
+                voting_power: 20,
+            };
+            let guardians = Vec::from_array(&e, [g1, g2]);
+            assert_eq!(
+                validate_guardian_set(&guardians),
+                Err(ErrorCode::DuplicateGuardian)
+            );
+        });
+    }
+
+    #[test]
+    fn test_validate_guardian_set_rejects_zero_voting_power() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let g1 = guardian(&e, 10);
+            let g2 = guardian(&e, 0);
+            let guardians = Vec::from_array(&e, [g1, g2]);
+            assert_eq!(
+                validate_guardian_set(&guardians),
+                Err(ErrorCode::InvalidVotingPower)
+            );
+        });
+    }
+
+    #[test]
+    fn test_validate_guardian_set_rejects_overflowing_total_power() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            // Each entry is individually valid, but the sum exceeds u32::MAX.
+            let g1 = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+            let g2 = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+            let g3 = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+            let g4 = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+            let g5 = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+            let guardians = Vec::from_array(&e, [g1, g2, g3, g4, g5]);
+            assert_eq!(
+                validate_guardian_set(&guardians),
+                Err(ErrorCode::ArithmeticOverflow)
+            );
+        });
+    }
+
+    #[test]
+    fn test_initialize_guardians_rejects_duplicates_and_zero_power() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let addr = Address::generate(&e);
+            let dup = Vec::from_array(
+                &e,
+                [
+                    Guardian {
+                        address: addr.clone(),
+                        voting_power: 10,
+                    },
+                    Guardian {
+                        address: addr,
+                        voting_power: 10,
+                    },
+                ],
+            );
+            assert_eq!(
+                initialize_guardians(&e, dup),
+                Err(ErrorCode::DuplicateGuardian)
+            );
+
+            let zero = Vec::from_array(&e, [guardian(&e, 0)]);
+            assert_eq!(
+                initialize_guardians(&e, zero),
+                Err(ErrorCode::InvalidVotingPower)
+            );
+        });
+    }
+
+    #[test]
+    fn test_add_guardian_rejects_zero_power_and_overflow() {
+        let (e, contract_id) = setup();
+        e.as_contract(&contract_id, || {
+            let admin = Address::generate(&e);
+            set_admin(&e, admin);
+
+            let g1 = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+            initialize_guardians(&e, Vec::from_array(&e, [g1.clone()])).unwrap();
+
+            // Zero power is rejected.
+            let zero = guardian(&e, 0);
+            assert_eq!(
+                add_guardian(&e, zero),
+                Err(ErrorCode::InvalidVotingPower)
+            );
+
+            // Adding valid guardians until the total overflows u32 returns a
+            // typed error instead of panicking.
+            let mut overflowed = false;
+            for _ in 0..5 {
+                let g = guardian(&e, MAX_GUARDIAN_VOTING_POWER);
+                match add_guardian(&e, g) {
+                    Ok(()) => {}
+                    Err(ErrorCode::ArithmeticOverflow) => {
+                        overflowed = true;
+                        break;
+                    }
+                    Err(other) => panic!("unexpected error: {:?}", other),
+                }
+            }
+            assert!(overflowed, "expected ArithmeticOverflow from add_guardian");
         });
     }
 }

@@ -1,4 +1,5 @@
 use crate::errors::ErrorCode;
+use crate::modules::events;
 use crate::types::{ConfigKey, GOV_TTL_HIGH_THRESHOLD, GOV_TTL_LOW_THRESHOLD};
 use soroban_sdk::{Address, Env};
 
@@ -56,6 +57,8 @@ pub fn propose_admin(e: &Env, new_admin: Address) -> Result<(), ErrorCode> {
         .persistent()
         .set(&ConfigKey::PendingAdmin, &new_admin);
     bump_gov_ttl(e, &ConfigKey::PendingAdmin);
+    let current_admin = get_admin(e).unwrap_or_else(|| new_admin.clone());
+    events::emit_admin_transfer_proposed(e, &current_admin, &new_admin);
     Ok(())
 }
 
@@ -73,8 +76,10 @@ pub fn accept_admin(e: &Env, caller: Address) -> Result<(), ErrorCode> {
         return Err(ErrorCode::NotPendingOwner);
     }
     ensure_not_guardian(e, &pending)?;
-    set_admin(e, pending);
+    let previous_admin = get_admin(e).unwrap_or_else(|| pending.clone());
+    set_admin(e, pending.clone());
     e.storage().persistent().remove(&ConfigKey::PendingAdmin);
+    events::emit_admin_transferred(e, &previous_admin, &pending);
     Ok(())
 }
 
@@ -94,6 +99,17 @@ pub fn set_guardian(e: &Env, guardian: Address) -> Result<(), ErrorCode> {
         .persistent()
         .set(&ConfigKey::GuardianAccount, &guardian);
     bump_gov_ttl(e, &ConfigKey::GuardianAccount);
+    events::emit_guardian_set(e, &guardian);
+    Ok(())
+}
+
+/// Clear the guardian slot (current admin only). Emits a `guardian-cleared`
+/// event so indexers can observe the removal of the guardian.
+pub fn clear_guardian(e: &Env) -> Result<(), ErrorCode> {
+    require_admin(e)?;
+    let previous = get_guardian(e).ok_or(ErrorCode::NotAuthorized)?;
+    e.storage().persistent().remove(&ConfigKey::GuardianAccount);
+    events::emit_guardian_cleared(e, &previous);
     Ok(())
 }
 
@@ -118,7 +134,8 @@ pub fn set_governance_token(e: &Env, token: Address) -> Result<(), ErrorCode> {
 #[cfg(test)]
 mod ownership_transfer_tests {
     use super::{
-        accept_admin, cancel_admin_transfer, get_admin, propose_admin, set_admin, set_guardian,
+        accept_admin, cancel_admin_transfer, clear_guardian, get_admin, propose_admin, set_admin,
+        set_guardian,
     };
     use crate::errors::ErrorCode;
     use soroban_sdk::{testutils::Address as _, Address, Env};
@@ -218,6 +235,23 @@ mod ownership_transfer_tests {
         assert_eq!(err, ErrorCode::NotAuthorized);
         // Admin unchanged and pending transfer left intact for cancellation.
         assert_eq!(get_admin(&e), Some(owner));
+    }
+
+    #[test]
+    fn clear_guardian_removes_and_emits() {
+        let e = Env::default();
+        e.mock_all_auths();
+        let owner = Address::generate(&e);
+        set_admin(&e, owner);
+
+        let guardian = Address::generate(&e);
+        set_guardian(&e, guardian).unwrap();
+        clear_guardian(&e).unwrap();
+
+        assert_eq!(super::get_guardian(&e), None);
+        // Clearing again fails because no guardian is set.
+        let err = clear_guardian(&e).unwrap_err();
+        assert_eq!(err, ErrorCode::NotAuthorized);
     }
 }
 
