@@ -1,8 +1,32 @@
 #!/bin/bash
 # Gas Benchmarking Script for PredictIQ Contract
 # Tests CPU and memory limits with various market sizes
+#
+# Usage:
+#   ./gas_benchmark.sh [--cpu-threshold <instructions>] [--mem-threshold <bytes>]
+#
+# Environment overrides:
+#   CONTRACT_ID, NETWORK, ADMIN_SECRET
+#   RPC_URL         RPC endpoint used for simulation; must serve NETWORK
+#   CPU_THRESHOLD   Max CPU instructions per operation (default 100000000)
+#   MEM_THRESHOLD   Max memory bytes per operation (default 41943040)
+# Command-line flags take precedence over the environment.
+#
+# Requirements:
+#   - soroban CLI >= 21.5 (needs `contract invoke --build-only`), curl, jq
+#   - An RPC server whose simulateTransaction result includes `cost`. Newer RPC
+#     releases, including the public testnet endpoint, no longer return it; use
+#     a local network running an older release. Without it this script FAILS.
+#
+# Expected output format:
+#   `soroban contract invoke --build-only` prints one base64 transaction envelope
+#   on stdout. Simulating it must return JSON-RPC containing:
+#     {"result":{"cost":{"cpuInsns":"1234567","memBytes":"234567"}, ...}}
+#
+# Exit status: 0 if every operation was measured within its thresholds; non-zero
+# if a command fails, a figure is missing, or a threshold is exceeded.
 
-set -e
+set -euo pipefail
 
 # Colors for output
 RED='\033[0;31m'
@@ -19,6 +43,33 @@ echo ""
 CONTRACT_ID="${CONTRACT_ID:-CDUMMYCONTRACTIDFORLOCALTESTING}"
 NETWORK="${NETWORK:-testnet}"
 ADMIN_SECRET="${ADMIN_SECRET:-SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX}"
+
+RPC_URL="${RPC_URL:-https://soroban-testnet.stellar.org}"
+CPU_THRESHOLD="${CPU_THRESHOLD:-100000000}"
+MEM_THRESHOLD="${MEM_THRESHOLD:-41943040}"
+
+fail() {
+    echo -e "${RED}✗ $1${NC}" >&2
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cpu-threshold) CPU_THRESHOLD="${2:-}"; shift 2 || fail "$1 needs a value" ;;
+        --mem-threshold) MEM_THRESHOLD="${2:-}"; shift 2 || fail "$1 needs a value" ;;
+        *) fail "Unknown argument: $1" ;;
+    esac
+done
+
+[[ "$CPU_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || fail "Invalid CPU threshold: '$CPU_THRESHOLD'"
+[[ "$MEM_THRESHOLD" =~ ^[1-9][0-9]*$ ]] || fail "Invalid memory threshold: '$MEM_THRESHOLD'"
+
+for tool in soroban curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || fail "Required tool not found: $tool"
+done
+
+FAILURES=0
+SUMMARY=()
 
 # Build the contract
 echo -e "${YELLOW}Building contract...${NC}"
@@ -63,22 +114,49 @@ echo -e "${GREEN}✓ Contract initialized${NC}"
 echo ""
 
 # Benchmark function
+# Usage: benchmark_operation <operation> <description> [contract args...]
 benchmark_operation() {
     local operation=$1
     local description=$2
-    local args=$3
-    
+    shift 2
+    local envelope request response cpu mem line status="PASS"
+    local invoke=(soroban contract invoke
+        --id "$CONTRACT_ID"
+        --network "$NETWORK"
+        --source "$ADMIN_SECRET")
+
     echo -e "${YELLOW}Benchmarking: $description${NC}"
-    
-    # Run with instruction metering
-    local output=$(soroban contract invoke \
-        --id "$CONTRACT_ID" \
-        --network "$NETWORK" \
-        -- "$operation" $args 2>&1)
-    
-    # Extract instruction count (this is simulated - actual implementation depends on Soroban CLI)
-    echo "$output"
-    echo -e "${GREEN}✓ Complete${NC}"
+
+    # Simulate first: the simulation result carries the metered resources.
+    envelope=$("${invoke[@]}" --build-only -- "$operation" "$@") \
+        || fail "$description: could not build the transaction"
+    request=$(jq -n --arg tx "$envelope" \
+        '{jsonrpc: "2.0", id: 1, method: "simulateTransaction", params: {transaction: $tx}}')
+    response=$(curl -sS --fail --max-time 60 -H 'Content-Type: application/json' \
+        -d "$request" "$RPC_URL") || fail "$description: simulation request failed"
+
+    cpu=$(jq -r '.result.cost.cpuInsns? // empty' <<<"$response" 2>/dev/null) || cpu=""
+    mem=$(jq -r '.result.cost.memBytes? // empty' <<<"$response" 2>/dev/null) || mem=""
+    # A failed simulation can report zero cost, so check for errors first.
+    if jq -e '.error // .result.error' <<<"$response" >/dev/null 2>&1; then
+        echo "$response" >&2
+        fail "$description: simulation returned an error"
+    fi
+    if ! [[ "$cpu" =~ ^[1-9][0-9]*$ && "$mem" =~ ^[1-9][0-9]*$ ]]; then
+        echo "$response" >&2
+        fail "$description: CPU/memory figures unavailable in the simulation result"
+    fi
+
+    if [ "$cpu" -gt "$CPU_THRESHOLD" ] || [ "$mem" -gt "$MEM_THRESHOLD" ]; then
+        status="FAIL"
+        FAILURES=$((FAILURES + 1))
+    fi
+    line="$status  $description: CPU $cpu / $CPU_THRESHOLD instructions, memory $mem / $MEM_THRESHOLD bytes"
+    SUMMARY+=("$line")
+    echo "$line"
+
+    # Submit it so later operations see the resulting state.
+    "${invoke[@]}" -- "$operation" "$@" || fail "$description: invocation failed"
     echo ""
 }
 
@@ -87,11 +165,11 @@ echo "=========================================="
 echo "Test 1: Small Market (10 outcomes)"
 echo "=========================================="
 benchmark_operation "create_market" "Create 10-outcome market" \
-    "--creator $ADMIN_SECRET \
-     --description 'Test Market 10' \
-     --options '[\"A\",\"B\",\"C\",\"D\",\"E\",\"F\",\"G\",\"H\",\"I\",\"J\"]' \
-     --deadline 1735689600 \
-     --resolution_deadline 1735776000"
+    --creator "$ADMIN_SECRET" \
+    --description 'Test Market 10' \
+    --options '["A","B","C","D","E","F","G","H","I","J"]' \
+    --deadline 1735689600 \
+    --resolution_deadline 1735776000
 
 # Test 2: Create market with 50 outcomes
 echo "=========================================="
@@ -107,11 +185,11 @@ done
 OUTCOMES_50+=']'
 
 benchmark_operation "create_market" "Create 50-outcome market" \
-    "--creator $ADMIN_SECRET \
-     --description 'Test Market 50' \
-     --options '$OUTCOMES_50' \
-     --deadline 1735689600 \
-     --resolution_deadline 1735776000"
+    --creator "$ADMIN_SECRET" \
+    --description 'Test Market 50' \
+    --options "$OUTCOMES_50" \
+    --deadline 1735689600 \
+    --resolution_deadline 1735776000
 
 # Test 3: Create market with 100 outcomes (max)
 echo "=========================================="
@@ -127,11 +205,11 @@ done
 OUTCOMES_100+=']'
 
 benchmark_operation "create_market" "Create 100-outcome market" \
-    "--creator $ADMIN_SECRET \
-     --description 'Test Market 100' \
-     --options '$OUTCOMES_100' \
-     --deadline 1735689600 \
-     --resolution_deadline 1735776000"
+    --creator "$ADMIN_SECRET" \
+    --description 'Test Market 100' \
+    --options "$OUTCOMES_100" \
+    --deadline 1735689600 \
+    --resolution_deadline 1735776000
 
 # Test 4: Place multiple bets
 echo "=========================================="
@@ -140,10 +218,10 @@ echo "=========================================="
 for i in {1..10}; do
     echo "Placing bet $i..."
     benchmark_operation "place_bet" "Place bet $i" \
-        "--bettor $ADMIN_SECRET \
-         --market_id 1 \
-         --outcome 0 \
-         --amount 1000"
+        --bettor "$ADMIN_SECRET" \
+        --market_id 1 \
+        --outcome 0 \
+        --amount 1000
 done
 
 # Test 5: Resolve market and measure gas
@@ -151,30 +229,25 @@ echo "=========================================="
 echo "Test 5: Market Resolution"
 echo "=========================================="
 benchmark_operation "resolve_market" "Resolve market with winner" \
-    "--market_id 1 \
-     --winning_outcome 0"
+    --market_id 1 \
+    --winning_outcome 0
 
 # Test 6: Get resolution metrics
 echo "=========================================="
 echo "Test 6: Resolution Metrics"
 echo "=========================================="
 benchmark_operation "get_resolution_metrics" "Get resolution metrics" \
-    "--market_id 1 \
-     --outcome 0"
+    --market_id 1 \
+    --outcome 0
 
 # Summary
-echo ""
 echo "=========================================="
-echo "Benchmarking Complete"
+echo "Benchmark Summary (measured / threshold)"
 echo "=========================================="
+printf '%s\n' "${SUMMARY[@]}"
 echo ""
-echo "Key Findings:"
-echo "- Small markets (10 outcomes): Suitable for push payouts"
-echo "- Medium markets (50 outcomes): Threshold for pull payouts"
-echo "- Large markets (100 outcomes): Must use pull payouts"
-echo ""
-echo "Recommendations:"
-echo "1. Use pull payouts for markets with >50 potential winners"
-echo "2. Limit market outcomes to 100 to prevent excessive iteration"
-echo "3. Monitor instruction counts for markets approaching limits"
-echo ""
+
+if [ "$FAILURES" -gt 0 ]; then
+    fail "$FAILURES operation(s) exceeded their thresholds"
+fi
+echo -e "${GREEN}✓ All ${#SUMMARY[@]} operations within thresholds${NC}"
