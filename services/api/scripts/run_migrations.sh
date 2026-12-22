@@ -23,7 +23,9 @@
 #        c. Computes a SHA-256 checksum of the file.
 #        d. Runs the SQL inside a transaction.
 #        e. Records the version + checksum in schema_migrations.
-#   3. Exits non-zero on any failure; the transaction is rolled back automatically.
+#   3. Reports any already-applied file whose checksum no longer matches the
+#      recorded one (the file was edited after it ran). This is a warning only.
+#   4. Exits non-zero on any failure; the transaction is rolled back automatically.
 # =============================================================================
 set -euo pipefail
 
@@ -83,6 +85,29 @@ is_applied() {
 }
 
 # ---------------------------------------------------------------------------
+# Compare an applied file against its recorded checksum
+# ---------------------------------------------------------------------------
+recorded_checksum() {
+    local version="$1"
+    psql_exec -t -c \
+        "SELECT checksum FROM schema_migrations WHERE version = '$version' OR (version = '${version%%_*}' AND name = '$version');" \
+        2>/dev/null | tr -d '[:space:]'
+}
+
+# Returns 0 (and prints a warning) when the file changed after it was applied.
+checksum_mismatch() {
+    local file="$1" version="$2" recorded current
+    recorded="$(recorded_checksum "$version")"
+    [[ -n "$recorded" ]] || return 1
+    current="$(checksum_file "$file")"
+    if [[ "$recorded" != "$current" ]]; then
+        err "Checksum mismatch for [$version]: file changed after it was applied (recorded ${recorded:0:12}..., now ${current:0:12}...)"
+        return 0
+    fi
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # Apply a single migration file inside a transaction
 # ---------------------------------------------------------------------------
 apply_migration() {
@@ -118,6 +143,7 @@ cmd_status() {
     printf "  %-8s %-50s %-26s %s\n" "-------" "----" "----------" "--------"
 
     local any_pending=false
+    local any_modified=false
     for file in $(ls "$MIGRATIONS_DIR"/*.sql 2>/dev/null | sort); do
         local fname version name
         fname="$(basename "$file")"
@@ -131,7 +157,12 @@ cmd_status() {
                 | tr -d '[:space:]')
             local applied_at="${row%%|*}"
             local chk="${row##*|}"
-            printf "  %-8s %-50s %-26s %s\n" "${version%%_*}" "$name" "$applied_at" "${chk:0:12}..."
+            local marker=""
+            if checksum_mismatch "$file" "$version"; then
+                marker="  MODIFIED"
+                any_modified=true
+            fi
+            printf "  %-8s %-50s %-26s %s%s\n" "${version%%_*}" "$name" "$applied_at" "${chk:0:12}..." "$marker"
         else
             printf "  %-8s %-50s %-26s %s\n" "${version%%_*}" "$name" "(pending)" "-"
             any_pending=true
@@ -139,6 +170,9 @@ cmd_status() {
     done
 
     echo ""
+    if $any_modified; then
+        err "One or more applied migrations were modified after being applied (see MODIFIED above)."
+    fi
     if $any_pending; then
         log "There are pending migrations. Run without --status to apply them."
     else
@@ -211,6 +245,7 @@ cmd_run() {
 
         if is_applied "$version"; then
             log "Skipping [$version] — already applied"
+            checksum_mismatch "$file" "$version" || true
             (( skipped++ )) || true
         else
             apply_migration "$file" "$version"
