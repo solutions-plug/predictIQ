@@ -62,8 +62,66 @@ describe('rate-limit signal bus (#1339)', () => {
     expect(isRateLimited()).toBe(false);
   });
 
-  it('treats a missing/invalid Retry-After as a 1s window', () => {
-    reportRateLimited(NaN);
+  it('does not notify again for a shorter 429 later in the window', () => {
+    const listener = jest.fn();
+    onRateLimited(listener);
+
+    reportRateLimited(30);
+    jest.advanceTimersByTime(5000);
+    reportRateLimited(10);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(rateLimitRemainingSeconds()).toBe(25);
+  });
+
+  it('notifies once per extension, with the new remaining seconds', () => {
+    reportRateLimited(10);
+    const listener = jest.fn();
+    onRateLimited(listener);
+
+    reportRateLimited(20);
+    reportRateLimited(20);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith(20);
+  });
+
+  it('opens a new window after the previous one elapses', () => {
+    const listener = jest.fn();
+    onRateLimited(listener);
+
+    reportRateLimited(30);
+    jest.advanceTimersByTime(30_000);
+    reportRateLimited(5);
+
+    expect(listener).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenLastCalledWith(5);
+  });
+
+  it.each([NaN, Infinity, 0, -5])('treats an invalid Retry-After (%p) as a 1s window', (value) => {
+    const listener = jest.fn();
+    onRateLimited(listener);
+
+    reportRateLimited(value);
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledWith(1);
     expect(rateLimitRemainingSeconds()).toBe(1);
+    jest.advanceTimersByTime(1000);
+    expect(isRateLimited()).toBe(false);
+  });
+
+  it('stops notifying a listener after it unsubscribes, leaving others subscribed', () => {
+    const removed = jest.fn();
+    const kept = jest.fn();
+    const unsubscribe = onRateLimited(removed);
+    onRateLimited(kept);
+
+    reportRateLimited(5);
+    unsubscribe();
+    reportRateLimited(10);
+
+    expect(removed).toHaveBeenCalledTimes(1);
+    expect(kept).toHaveBeenCalledTimes(2);
   });
 });
